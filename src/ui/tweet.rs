@@ -128,7 +128,7 @@ pub fn tweet_row(
         .child(header)
         .children(reply_context(tweet, cx))
         .children(rich_text(&tweet.text, &format!("text-{id}"), cx))
-        .children(media_block(&tweet.media, &id, px(360.), playing, cx))
+        .children(media_block(&tweet.media, &id, px(480.), playing, cx))
         .children(card_block(tweet, cx));
 
     if let Some(quoted) = &tweet.quoted {
@@ -321,40 +321,51 @@ fn media_block(
         return None;
     }
 
-    if media.len() == 1 {
-        return Some(media_tile(
-            &media[0],
-            &format!("{id}-m0"),
-            single_height,
-            ObjectFit::Contain,
-            playing,
-            cx,
-        ));
-    }
-
-    let tile_height = single_height * 0.6;
+    // Each tile keeps its picture's aspect ratio, so nothing is cropped. A single
+    // picture is as tall as it needs up to `single_height`; pairs share a row
+    // height (widths proportional to their ratios) up to 60% of that.
+    let max_row_height = if media.len() == 1 {
+        single_height
+    } else {
+        single_height * 0.6
+    };
+    let gap = px(4.);
     let rows = media.chunks(2).enumerate().map(|(row, pair)| {
-        h_flex()
-            .gap_1()
-            .children(pair.iter().enumerate().map(|(col, item)| {
-                div().flex_1().min_w_0().child(media_tile(
-                    item,
-                    &format!("{id}-m{}", row * 2 + col),
-                    tile_height,
-                    ObjectFit::Cover,
-                    playing,
-                    cx,
-                ))
-            }))
+        let ratios: Vec<f32> = pair.iter().map(tile_aspect).collect();
+        let total: f32 = ratios.iter().sum();
+        let max_width = max_row_height * total + gap * (pair.len() as f32 - 1.);
+        h_flex().gap(gap).w_full().max_w(max_width).children(
+            pair.iter()
+                .zip(ratios)
+                .enumerate()
+                .map(|(col, (item, ratio))| {
+                    div()
+                        .flex_basis(px(0.))
+                        .flex_grow(ratio)
+                        .min_w_0()
+                        .child(media_tile(
+                            item,
+                            &format!("{id}-m{}", row * 2 + col),
+                            ratio,
+                            playing,
+                            cx,
+                        ))
+                }),
+        )
     });
-    Some(v_flex().gap_1().children(rows).into_any_element())
+    Some(v_flex().gap(gap).children(rows).into_any_element())
+}
+
+/// Picture ratio, clamped so extreme panoramas or strips stay usable; videos
+/// without a poster default to 16:9.
+fn tile_aspect(media: &MediaView) -> f32 {
+    media.aspect.unwrap_or(16. / 9.).clamp(0.25, 4.)
 }
 
 fn media_tile(
     media: &MediaView,
     id: &str,
-    height: Pixels,
-    fit: ObjectFit,
+    aspect: f32,
     playing: Option<&NowPlaying>,
     cx: &App,
 ) -> AnyElement {
@@ -373,7 +384,7 @@ fn media_tile(
         .id(SharedString::from(id.to_owned()))
         .relative()
         .w_full()
-        .h(height)
+        .aspect_ratio(aspect)
         .rounded_lg()
         .overflow_hidden()
         .bg(theme.muted)
@@ -399,7 +410,7 @@ fn media_tile(
             img(path)
                 .size_full()
                 .rounded_lg()
-                .object_fit(fit)
+                .object_fit(ObjectFit::Contain)
                 .with_fallback(move || placeholder("Image unavailable", muted)),
         ),
         (None, None) if is_video => tile,

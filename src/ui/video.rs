@@ -9,8 +9,20 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, RenderImage, Window};
 
-pub const WIDTH: u32 = 854;
-pub const HEIGHT: u32 = 480;
+/// Longest side of decoded frames.
+const MAX_SIDE: f32 = 854.;
+
+/// Frame size for a video of this width/height ratio (16:9 when unknown); even sides.
+fn frame_size(aspect: Option<f32>) -> (u32, u32) {
+    let aspect = aspect.unwrap_or(16. / 9.).clamp(0.25, 4.);
+    let (w, h) = if aspect >= 1. {
+        (MAX_SIDE, MAX_SIDE / aspect)
+    } else {
+        (MAX_SIDE * aspect, MAX_SIDE)
+    };
+    let even = |side: f32| ((side / 2.).round() as u32).max(1) * 2;
+    (even(w), even(h))
+}
 
 #[derive(Default)]
 struct Shared {
@@ -20,6 +32,8 @@ struct Shared {
 
 pub struct VideoPlayer {
     pub path: PathBuf,
+    width: u32,
+    height: u32,
     frame: Option<Arc<RenderImage>>,
     shared: Arc<Mutex<Shared>>,
     child: Child,
@@ -48,10 +62,17 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
 }
 
 impl VideoPlayer {
-    pub fn start(ffmpeg: &Path, path: &Path, looped: bool, sound: bool) -> Option<Self> {
+    pub fn start(
+        ffmpeg: &Path,
+        path: &Path,
+        aspect: Option<f32>,
+        looped: bool,
+        sound: bool,
+    ) -> Option<Self> {
+        let (width, height) = frame_size(aspect);
         let filter = format!(
-            "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,\
-             pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,format=bgra"
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,\
+             pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,format=bgra"
         );
         let mut command = Command::new(ffmpeg);
         command.args(["-v", "error", "-nostdin", "-re"]);
@@ -113,7 +134,7 @@ impl VideoPlayer {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let writer = shared.clone();
         std::thread::spawn(move || {
-            let size = (WIDTH * HEIGHT * 4) as usize;
+            let size = (width * height * 4) as usize;
             loop {
                 let mut buffer = vec![0u8; size];
                 if stdout.read_exact(&mut buffer).is_err() {
@@ -126,6 +147,8 @@ impl VideoPlayer {
 
         Some(Self {
             path: path.to_owned(),
+            width,
+            height,
             frame: None,
             shared,
             child,
@@ -146,7 +169,7 @@ impl VideoPlayer {
         let Some(bytes) = latest else {
             return false;
         };
-        let Some(buffer) = image::RgbaImage::from_raw(WIDTH, HEIGHT, bytes) else {
+        let Some(buffer) = image::RgbaImage::from_raw(self.width, self.height, bytes) else {
             return false;
         };
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));

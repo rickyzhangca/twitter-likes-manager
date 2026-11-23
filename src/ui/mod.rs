@@ -171,7 +171,11 @@ impl AppView {
                 Ok("settings") => Page::Settings,
                 _ => Page::Likes,
             },
-            query: TweetQuery::default(),
+            // `TLM_SEARCH=text` starts with that search (also for screenshots).
+            query: TweetQuery {
+                search: std::env::var("TLM_SEARCH").unwrap_or_default(),
+                ..TweetQuery::default()
+            },
             ids: Vec::new(),
             cache: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(800.)),
@@ -309,7 +313,7 @@ impl AppView {
         }
         let center = viewport.center().y;
         let first = self.list.logical_scroll_top().item_ix;
-        let mut best: Option<(Pixels, PathBuf)> = None;
+        let mut best: Option<(Pixels, PathBuf, Option<f32>)> = None;
 
         for ix in first..(first + 12).min(self.ids.len()) {
             let Some(bounds) = self.list.bounds_for_item(ix) else {
@@ -335,26 +339,29 @@ impl AppView {
                 .iter()
                 .chain(tweet.quoted.iter().flat_map(|quoted| quoted.media.iter()))
                 .find(|media| media.kind != crate::parse::MediaKind::Photo)
-                .and_then(|media| media.local.clone());
-            let Some(path) = video else { continue };
+                .and_then(|media| Some((media.local.clone()?, media.aspect)));
+            let Some((path, aspect)) = video else {
+                continue;
+            };
             if self.autoscroll && self.played.contains(&path) {
                 continue;
             }
             let distance = (bounds.center().y - center).abs();
-            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
-                best = Some((distance, path));
+            if best.as_ref().is_none_or(|(d, _, _)| distance < *d) {
+                best = Some((distance, path, aspect));
             }
         }
 
-        let wanted = best.map(|(_, path)| path);
-        if self.player.as_ref().map(|player| &player.path) == wanted.as_ref() {
+        let wanted = best.map(|(_, path, aspect)| (path, aspect));
+        if self.player.as_ref().map(|player| &player.path) == wanted.as_ref().map(|(path, _)| path)
+        {
             return false;
         }
         if let Some(player) = self.player.take() {
             player.stop(window, cx);
         }
-        if let Some(path) = wanted {
-            self.player = VideoPlayer::start(&ffmpeg, &path, !self.autoscroll, self.sound);
+        if let Some((path, aspect)) = wanted {
+            self.player = VideoPlayer::start(&ffmpeg, &path, aspect, !self.autoscroll, self.sound);
         }
         true
     }

@@ -76,6 +76,8 @@ pub struct MediaView {
     pub remote_url: String,
     pub local: Option<PathBuf>,
     pub poster: Option<PathBuf>,
+    /// Width / height of the downloaded picture (photo, or video poster).
+    pub aspect: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -475,11 +477,28 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|(kind, remote_url, local, poster)| MediaView {
-                kind: MediaKind::from_db(&kind),
-                remote_url,
-                local: self.abs(local),
-                poster: self.abs(poster),
+            .map(|(kind, remote_url, local, poster)| {
+                let kind = MediaKind::from_db(&kind);
+                let local = self.abs(local);
+                let poster = self.abs(poster);
+                let picture = if kind == MediaKind::Photo {
+                    &local
+                } else {
+                    &poster
+                };
+                // Header-only read; the view caches loaded tweets.
+                let aspect = picture
+                    .as_ref()
+                    .and_then(|path| imagesize::size(path).ok())
+                    .filter(|size| size.width > 0 && size.height > 0)
+                    .map(|size| size.width as f32 / size.height as f32);
+                MediaView {
+                    kind,
+                    remote_url,
+                    local,
+                    poster,
+                    aspect,
+                }
             })
             .collect();
         tweet.tags = self
