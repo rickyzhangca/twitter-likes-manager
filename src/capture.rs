@@ -28,6 +28,8 @@ pub struct CaptureOptions {
     pub max_likes: Option<usize>,
     pub incremental: bool,
     pub known_ids: HashSet<String>,
+    /// X handle this archive belongs to; a sync signed in as anyone else is refused.
+    pub expected_account: Option<String>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -54,6 +56,7 @@ impl StopReason {
 
 pub struct CaptureResult {
     pub file: Option<PathBuf>,
+    pub account: Option<String>,
     pub captured: usize,
     pub stop: StopReason,
     pub error: Option<String>,
@@ -141,7 +144,17 @@ async fn run(
         page.goto("https://x.com/home").await?;
     }
 
-    let likes_url = resolve_likes_url(&page).await?;
+    let account = resolve_account(&page).await?;
+    if let Some(expected) = &options.expected_account
+        && !expected.eq_ignore_ascii_case(&account)
+    {
+        return Err(anyhow!(
+            "Chrome for this profile is signed in as @{account}, but this archive belongs to @{expected}. \
+             Sign out there and sign in as @{expected}, or create a separate profile."
+        ));
+    }
+    progress(format!("Signed in as @{account}."), 0);
+    let likes_url = format!("https://x.com/{account}/likes");
     let shared = Arc::new(Mutex::new(Shared::default()));
     let listener = tokio::spawn(listen(
         page.clone(),
@@ -162,6 +175,7 @@ async fn run(
         Err(error) => return Err(error),
     };
     Ok(CaptureResult {
+        account: Some(account),
         file: state.file.clone(),
         captured: state.ids.len(),
         stop,
@@ -313,15 +327,20 @@ async fn has_session(page: &Page) -> bool {
         .unwrap_or(false)
 }
 
-async fn resolve_likes_url(page: &Page) -> Result<String> {
+/// Screen name of the signed-in account, from the profile link on x.com/home.
+async fn resolve_account(page: &Page) -> Result<String> {
     for _ in 0..40 {
         let href: Option<String> = page
             .evaluate("document.querySelector('a[data-testid=\"AppTabBar_Profile_Link\"]')?.getAttribute('href') ?? null")
             .await
             .ok()
             .and_then(|result| result.into_value().ok());
-        if let Some(href) = href.filter(|href| href.starts_with('/')) {
-            return Ok(format!("https://x.com{href}/likes"));
+        if let Some(handle) = href
+            .as_deref()
+            .and_then(|href| href.strip_prefix('/'))
+            .filter(|h| !h.is_empty())
+        {
+            return Ok(handle.to_owned());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -330,6 +349,7 @@ async fn resolve_likes_url(page: &Page) -> Result<String> {
 
 fn empty_result(stop: StopReason) -> CaptureResult {
     CaptureResult {
+        account: None,
         file: None,
         captured: 0,
         stop,

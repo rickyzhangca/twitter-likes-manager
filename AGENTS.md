@@ -11,6 +11,7 @@ A private macOS app that archives the user's X (Twitter) likes locally — text,
 
 ## Architecture
 
+- `src/profiles.rs` — one archive per X account. The root data folder is the "Main" profile; others live in `profiles/<folder>/` (same layout: archive.db, media/, sync-captures/, playwright-profile/). `profiles.json` stores the list and the active one. Each archive records its X handle (`meta.account`) on its first sync; later syncs signed in as another account are refused, and a first sync whose likes don't overlap an existing archive is rejected (capture deleted).
 - `src/parse.rs` — X GraphQL `Likes` response parsing (tweets, quoted tweets, media, cards, polls, note tweets). Pure; unit-tested.
 - `src/store.rs` — SQLite (rusqlite, bundled, FTS5 trigram). Schema, one-time migration from the old Electron database (`PRAGMA user_version` 2), queries, tags, deletions (tombstones in `deleted_tweets`), export, `like.js` import, rebuild from captures, pending-download bookkeeping.
 - `src/capture.rs` — launches Google Chrome over CDP (chromiumoxide) with the archive's own profile (`playwright-profile/`, kept from the Electron era; needs `--use-mock-keychain` to read its cookies), scrolls the Likes timeline and appends every Likes response to `sync-captures/<time>/likes-responses.jsonl`.

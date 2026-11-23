@@ -326,6 +326,15 @@ impl Store {
             .is_some())
     }
 
+    /// X handle this archive belongs to (set by the first sync).
+    pub fn account(&self) -> Result<Option<String>> {
+        self.meta("account")
+    }
+
+    pub fn set_account(&self, handle: &str) -> Result<()> {
+        set_meta(&self.conn, "account", handle)
+    }
+
     fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn

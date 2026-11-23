@@ -21,13 +21,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::jobs::{Job, JobStatus, Jobs};
+use crate::profiles::{Profile, Profiles};
 use crate::store::{Stats, Store, SyncLogEntry, TagCount, TweetQuery, TweetView};
 use image_cache::LruImageCache;
 use tweet::{RowActions, format_count, short_date};
 
 actions!(app, [Quit]);
 
-pub fn run(data_dir: PathBuf) {
+pub fn run(root: PathBuf) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -46,7 +47,7 @@ pub fn run(data_dir: PathBuf) {
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| AppView::new(data_dir.clone(), window, cx))
+                cx.new(|cx| AppView::new(root.clone(), window, cx))
             });
             if let Err(error) = opened {
                 eprintln!("failed to open window: {error:#}");
@@ -64,6 +65,9 @@ enum Page {
 }
 
 pub struct AppView {
+    profiles: Profiles,
+    profile: Profile,
+    account: Option<String>,
     store: Store,
     jobs: Jobs,
     page: Page,
@@ -84,10 +88,12 @@ pub struct AppView {
 }
 
 impl AppView {
-    fn new(data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = Store::open(&data_dir).expect("open archive database");
+    fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let profiles = Profiles::load(&root);
+        let profile = profiles.active();
+        let store = Store::open(&profile.dir).expect("open archive database");
         let _ = store.close_stale_sync_logs();
-        let jobs = Jobs::new(data_dir);
+        let jobs = Jobs::new(profile.dir.clone());
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search text or author…"));
         let subscription =
@@ -120,6 +126,9 @@ impl AppView {
         });
 
         let mut view = Self {
+            profiles,
+            profile,
+            account: None,
             store,
             jobs,
             // `TLM_PAGE=sync|settings` opens another page first (handy for screenshots).
@@ -155,6 +164,7 @@ impl AppView {
     // ---- data -------------------------------------------------------------
 
     fn reload_all(&mut self, cx: &mut Context<Self>) {
+        self.account = self.store.account().ok().flatten();
         self.stats = self.store.stats().unwrap_or_default();
         self.tags = self.store.tags().unwrap_or_default();
         self.sync_log = self.store.sync_log(12).unwrap_or_default();
@@ -233,6 +243,98 @@ impl AppView {
         }
         self.status = self.jobs.status();
         cx.notify();
+    }
+
+    // ---- profiles ---------------------------------------------------------
+
+    fn switch_profile(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        if profile == self.profile {
+            self.page = Page::Likes;
+            cx.notify();
+            return;
+        }
+        if self.jobs.is_running() {
+            window.push_notification(
+                Notification::new()
+                    .message("Wait for the running task to finish (or stop it) before switching profiles.")
+                    .with_type(NotificationType::Warning),
+                cx,
+            );
+            return;
+        }
+        let store = match Store::open(&profile.dir) {
+            Ok(store) => store,
+            Err(error) => {
+                window.push_notification(
+                    Notification::new()
+                        .message(format!("{error:#}"))
+                        .with_type(NotificationType::Error),
+                    cx,
+                );
+                return;
+            }
+        };
+        let _ = store.close_stale_sync_logs();
+        let _ = self.profiles.set_active(&profile.folder);
+        self.store = store;
+        self.jobs = Jobs::new(profile.dir.clone());
+        self.status = JobStatus::default();
+        self.profile = profile;
+        self.query = TweetQuery::default();
+        self.page = Page::Likes;
+        self.search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.ids.clear();
+        self.reload_all(cx);
+        if self.store.needs_rebuild().unwrap_or(false) {
+            self.jobs.start(Job::Rebuild);
+        }
+    }
+
+    fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Alt account"));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let input = input.clone();
+            dialog
+                .confirm()
+                .title("New profile")
+                .description(
+                    "A separate archive with its own Chrome login. Run a sync in it and sign in to the other X account there.",
+                )
+                .child(Input::new(&input))
+                .ok_text("Create")
+                .on_ok(move |_, window, cx| {
+                    let name = input.read(cx).value().to_string();
+                    let _ = view.update(cx, |this, cx| {
+                        if this.jobs.is_running() {
+                            window.push_notification(
+                                Notification::new()
+                                    .message("Wait for the running task to finish first.")
+                                    .with_type(NotificationType::Warning),
+                                cx,
+                            );
+                            return;
+                        }
+                        let previous = this.profile.folder.clone();
+                        match this.profiles.create(&name) {
+                            Ok(profile) => {
+                                // `create` already made it active; switch_profile reopens everything.
+                                let _ = this.profiles.set_active(&previous);
+                                this.switch_profile(profile, window, cx);
+                                this.page = Page::Sync;
+                            }
+                            Err(error) => window.push_notification(
+                                Notification::new().message(format!("{error:#}")).with_type(NotificationType::Error),
+                                cx,
+                            ),
+                        }
+                    });
+                    true
+                })
+        });
     }
 
     // ---- actions ----------------------------------------------------------
@@ -450,13 +552,46 @@ impl AppView {
                     })),
             );
 
+        let profiles = SidebarMenu::new()
+            .children(self.profiles.all().into_iter().map(|profile| {
+                let active = profile == self.profile;
+                SidebarMenuItem::new(SharedString::from(profile.name.clone()))
+                    .icon(IconName::CircleUser)
+                    .active(
+                        active && self.page == Page::Likes && self.query == TweetQuery::default(),
+                    )
+                    .when(active, |item| {
+                        item.suffix(|_, _| div().text_xs().child("●"))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_profile(profile.clone(), window, cx)
+                    }))
+            }))
+            .child(
+                SidebarMenuItem::new("New profile…")
+                    .icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_profile(window, cx))),
+            );
+
+        let subtitle = match &self.account {
+            Some(account) => format!("{} · @{account}", self.profile.name),
+            None => self.profile.name.clone(),
+        };
         let mut sidebar = Sidebar::new("sidebar")
-            .header(SidebarHeader::new().child(div().font_semibold().child("Likes Archive")))
+            .header(
+                SidebarHeader::new().child(
+                    v_flex()
+                        .child(div().font_semibold().child("Likes Archive"))
+                        .child(div().text_xs().opacity(0.6).child(subtitle)),
+                ),
+            )
             .child(SidebarGroup::new("Library").child(library));
         if !self.tags.is_empty() {
             sidebar = sidebar.child(SidebarGroup::new("Tags").child(tags));
         }
-        sidebar.child(SidebarGroup::new("App").child(app))
+        sidebar
+            .child(SidebarGroup::new("Profiles").child(profiles))
+            .child(SidebarGroup::new("App").child(app))
     }
 
     fn render_likes(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -735,12 +870,24 @@ impl AppView {
                 }))
         }));
 
+        let account_line = match &self.account {
+            Some(account) => format!(
+                "Profile \"{}\" archives @{account}. Syncs signed in as any other account are refused.",
+                self.profile.name
+            ),
+            None => format!(
+                "Profile \"{}\" has no account yet: the first sync records whoever is signed in to its Chrome window.",
+                self.profile.name
+            ),
+        };
+
         page(
             "Sync",
-            "Opens Google Chrome with the archive's own profile, scrolls your Likes timeline and \
+            "Opens Google Chrome with this profile's own login, scrolls your Likes timeline and \
              saves every response. Sign in there the first time.",
             v_flex()
                 .gap_5()
+                .child(div().text_sm().child(account_line))
                 .children(progress)
                 .child(actions)
                 .child(stat_grid(&self.stats, &theme))

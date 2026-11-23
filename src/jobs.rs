@@ -188,6 +188,7 @@ impl Jobs {
                 max_likes,
                 incremental,
                 known_ids: store.known_like_ids()?,
+                expected_account: store.account()?,
                 cancel: self.cancel.clone(),
             },
             |message, captured| {
@@ -208,6 +209,32 @@ impl Jobs {
 
         self.update(|s| s.message = "Importing captured likes…".into());
         let parsed = parse::parse_capture_file(file, max_likes)?;
+
+        if store.account()?.is_none() {
+            // Older archives don't know their account. If none of what Chrome
+            // captured is already archived, it is probably someone else's likes.
+            let known = store.known_like_ids()?;
+            let overlap = parsed
+                .likes
+                .iter()
+                .filter(|like| known.contains(&like.tweet.id))
+                .count();
+            if !known.is_empty() && parsed.likes.len() >= 20 && overlap == 0 {
+                // Don't leave it where "Rebuild from captures" would import it.
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                anyhow::bail!(
+                    "None of the {} captured likes are in this archive, so Chrome is probably signed in to a \
+                     different account (@{}). Nothing was imported. Create a separate profile for that account.",
+                    parsed.likes.len(),
+                    capture.account.as_deref().unwrap_or("?")
+                );
+            }
+            if let Some(account) = &capture.account {
+                store.set_account(account)?;
+            }
+        }
         let imported = store.import_capture(&parsed)?;
         self.bump();
 
