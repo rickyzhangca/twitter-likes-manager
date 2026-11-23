@@ -1087,6 +1087,22 @@ impl AppView {
                     })),
             )
             .child(
+                Button::new("backup-account")
+                    .outline()
+                    .label("Back up account")
+                    .tooltip("Save this account's profile, posts and following list, to rebuild it if you lose access")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start(
+                            Job::BackupAccount {
+                                auth_token: this.take_login_token(window, cx),
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+            )
+            .child(
                 Button::new("download")
                     .outline()
                     .label(format!(

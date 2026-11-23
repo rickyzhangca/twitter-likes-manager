@@ -1,3 +1,4 @@
+mod backup;
 mod capture;
 mod download;
 mod jobs;

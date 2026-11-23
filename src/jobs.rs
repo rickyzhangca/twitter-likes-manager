@@ -20,6 +20,10 @@ pub enum Job {
         /// Copied `auth_token` cookie, for accounts that can't sign in again.
         auth_token: Option<String>,
     },
+    /// Own profile, posts and following list, saved for rebuilding the account.
+    BackupAccount {
+        auth_token: Option<String>,
+    },
     DownloadMissing,
     Rebuild,
     Export(PathBuf),
@@ -30,6 +34,7 @@ impl Job {
     fn title(&self) -> &'static str {
         match self {
             Self::Sync { .. } => "Sync",
+            Self::BackupAccount { .. } => "Account backup",
             Self::DownloadMissing => "Download",
             Self::Rebuild => "Rebuild",
             Self::Export(_) => "Export",
@@ -136,6 +141,25 @@ impl Jobs {
                 max_likes,
                 auth_token,
             } => self.sync(&store, incremental, max_likes, auth_token).await,
+            Job::BackupAccount { auth_token } => {
+                let outcome = crate::backup::backup_account(
+                    &self.data_dir,
+                    store.account()?,
+                    auth_token,
+                    self.cancel.clone(),
+                    |message| self.update(|s| s.message = message),
+                )
+                .await?;
+                let _ = std::process::Command::new("open").arg(&outcome.dir).spawn();
+                Ok(format!(
+                    "Backed up {} posts, {} following and {} media files ({} failed) to {}",
+                    outcome.posts,
+                    outcome.following,
+                    outcome.media_saved,
+                    outcome.media_failed,
+                    outcome.dir.display()
+                ))
+            }
             Job::DownloadMissing => {
                 let (saved, failed, gone) = self.download_missing(&store).await?;
                 Ok(format!(

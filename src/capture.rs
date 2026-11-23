@@ -74,56 +74,65 @@ struct Shared {
     known_streak: usize,
 }
 
-pub async fn capture_likes(
-    options: CaptureOptions,
-    progress: impl Fn(String, usize),
-) -> Result<CaptureResult> {
-    std::fs::create_dir_all(&options.profile_dir)?;
-    progress("Opening Chrome with the archive's X profile…".into(), 0);
-
-    let mut builder = BrowserConfig::builder()
-        .with_head()
-        .user_data_dir(&options.profile_dir)
-        .disable_default_args()
-        .viewport(None)
-        .window_size(1440, 960)
-        .launch_timeout(Duration::from_secs(60))
-        .request_timeout(Duration::from_secs(60))
-        .args([
-            // Cookies in the profile were encrypted with Chromium's mock keychain key.
-            "--use-mock-keychain",
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]);
-    if Path::new(CHROME_PATH).exists() {
-        builder = builder.chrome_executable(CHROME_PATH);
-    }
-    let config = builder.build().map_err(|error| anyhow!(error))?;
-    let (mut browser, mut handler) = Browser::launch(config)
-        .await
-        .context("Could not start Google Chrome (is it installed and closed for this profile?)")?;
-    let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
-
-    let result = run(&browser, &options, &progress).await;
-
-    let _ = browser.close().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
-    handler_task.abort();
-    result
+/// Chrome on the archive's own profile, driven over CDP.
+pub(crate) struct Session {
+    pub browser: Browser,
+    handler: tokio::task::JoinHandle<()>,
 }
 
-async fn run(
-    browser: &Browser,
-    options: &CaptureOptions,
-    progress: &impl Fn(String, usize),
-) -> Result<CaptureResult> {
-    let page = match browser.pages().await?.into_iter().next() {
-        Some(page) => page,
-        None => browser.new_page("about:blank").await?,
-    };
+impl Session {
+    pub(crate) async fn launch(profile_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(profile_dir)?;
+        let mut builder = BrowserConfig::builder()
+            .with_head()
+            .user_data_dir(profile_dir)
+            .disable_default_args()
+            .viewport(None)
+            .window_size(1440, 960)
+            .launch_timeout(Duration::from_secs(60))
+            .request_timeout(Duration::from_secs(60))
+            .args([
+                // Cookies in the profile were encrypted with Chromium's mock keychain key.
+                "--use-mock-keychain",
+                "--disable-blink-features=AutomationControlled",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]);
+        if Path::new(CHROME_PATH).exists() {
+            builder = builder.chrome_executable(CHROME_PATH);
+        }
+        let config = builder.build().map_err(|error| anyhow!(error))?;
+        let (browser, mut handler) = Browser::launch(config).await.context(
+            "Could not start Google Chrome (is it installed and closed for this profile?)",
+        )?;
+        let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        Ok(Self { browser, handler })
+    }
 
-    if let Some(token) = &options.auth_token {
+    pub(crate) async fn page(&self) -> Result<Page> {
+        Ok(match self.browser.pages().await?.into_iter().next() {
+            Some(page) => page,
+            None => self.browser.new_page("about:blank").await?,
+        })
+    }
+
+    pub(crate) async fn close(mut self) {
+        let _ = self.browser.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.browser.wait()).await;
+        self.handler.abort();
+    }
+}
+
+/// Makes sure the page is signed in to X (applying a copied `auth_token` first,
+/// else waiting for the user to sign in) and returns the account's handle.
+/// `None` means the user cancelled while signing in.
+pub(crate) async fn sign_in(
+    page: &Page,
+    auth_token: Option<&str>,
+    cancel: &AtomicBool,
+    progress: &impl Fn(String, usize),
+) -> Result<Option<String>> {
+    if let Some(token) = auth_token {
         progress("Applying the copied X login…".into(), 0);
         page.goto("https://x.com/robots.txt").await?;
         let expires = chrono::Utc::now().timestamp() as f64 + 365.0 * 24.0 * 3600.0;
@@ -143,29 +152,58 @@ async fn run(
 
     progress("Checking the X session…".into(), 0);
     page.goto("https://x.com/home").await?;
-    if !has_session(&page).await {
+    if !has_session(page).await {
         page.goto("https://x.com/login").await?;
         progress(
-            "Sign in to X in the Chrome window. The sync continues on its own afterwards.".into(),
+            "Sign in to X in the Chrome window. This continues on its own afterwards.".into(),
             0,
         );
         let deadline = Instant::now() + LOGIN_TIMEOUT;
         loop {
-            if options.cancel.load(Ordering::Relaxed) {
-                return Ok(empty_result(StopReason::Cancelled));
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
             }
             if Instant::now() > deadline {
                 return Err(anyhow!("Timed out waiting for X sign-in."));
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
-            if has_session(&page).await {
+            if has_session(page).await {
                 break;
             }
         }
         page.goto("https://x.com/home").await?;
     }
+    resolve_account(page).await.map(Some)
+}
 
-    let account = resolve_account(&page).await?;
+pub async fn capture_likes(
+    options: CaptureOptions,
+    progress: impl Fn(String, usize),
+) -> Result<CaptureResult> {
+    progress("Opening Chrome with the archive's X profile…".into(), 0);
+    let session = Session::launch(&options.profile_dir).await?;
+    let result = run(&session, &options, &progress).await;
+    session.close().await;
+    result
+}
+
+async fn run(
+    session: &Session,
+    options: &CaptureOptions,
+    progress: &impl Fn(String, usize),
+) -> Result<CaptureResult> {
+    let page = session.page().await?;
+    let Some(account) = sign_in(
+        &page,
+        options.auth_token.as_deref(),
+        &options.cancel,
+        progress,
+    )
+    .await?
+    else {
+        return Ok(empty_result(StopReason::Cancelled));
+    };
+
     if let Some(expected) = &options.expected_account
         && !expected.eq_ignore_ascii_case(&account)
     {
@@ -341,7 +379,7 @@ async fn listen(
     Ok(())
 }
 
-async fn has_session(page: &Page) -> bool {
+pub(crate) async fn has_session(page: &Page) -> bool {
     page.get_cookies()
         .await
         .map(|cookies| cookies.iter().any(|cookie| cookie.name == "auth_token"))
