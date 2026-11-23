@@ -80,6 +80,8 @@ pub struct AppView {
     cache: HashMap<String, Rc<TweetView>>,
     list: ListState,
     search: Entity<InputState>,
+    /// Optional `auth_token` cookie pasted on the Sync page.
+    login_token: Entity<InputState>,
     images: Entity<LruImageCache>,
     stats: Stats,
     tags: Vec<TagCount>,
@@ -107,6 +109,11 @@ impl AppView {
         let jobs = Jobs::new(profile.dir.clone());
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search text or author…"));
+        let login_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("auth_token cookie (optional)")
+        });
         let subscription =
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -167,6 +174,7 @@ impl AppView {
             cache: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             search,
+            login_token,
             images: LruImageCache::new(64, cx),
             stats: Stats::default(),
             tags: Vec::new(),
@@ -382,6 +390,17 @@ impl AppView {
         } else if visible_change {
             cx.notify();
         }
+    }
+
+    /// The pasted login cookie, cleared from the field once used (Chrome keeps it).
+    fn take_login_token(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let token = self.login_token.read(cx).value().trim().to_owned();
+        if token.is_empty() {
+            return None;
+        }
+        self.login_token
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        Some(token)
     }
 
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
@@ -1042,6 +1061,7 @@ impl AppView {
                             Job::Sync {
                                 incremental: true,
                                 max_likes: None,
+                                auth_token: this.take_login_token(window, cx),
                             },
                             window,
                             cx,
@@ -1059,6 +1079,7 @@ impl AppView {
                             Job::Sync {
                                 incremental: false,
                                 max_likes: None,
+                                auth_token: this.take_login_token(window, cx),
                             },
                             window,
                             cx,
@@ -1131,6 +1152,22 @@ impl AppView {
                 .child(div().text_sm().child(account_line))
                 .children(progress)
                 .child(actions)
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().font_semibold().child("Can't sign in again?"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "In a browser that is still signed in to the account: x.com → DevTools \
+                                     → Application → Cookies → https://x.com → copy the value of auth_token, \
+                                     paste it here, then press Sync. The sync window gets that login.",
+                                ),
+                        )
+                        .child(div().max_w(px(480.)).child(Input::new(&self.login_token))),
+                )
                 .child(stat_grid(&self.stats, &theme))
                 .child(
                     v_flex()

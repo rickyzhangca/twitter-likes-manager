@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::network::{
-    EventLoadingFinished, EventResponseReceived, GetResponseBodyParams, RequestId,
+    CookieParam, CookieSameSite, EventLoadingFinished, EventResponseReceived,
+    GetResponseBodyParams, RequestId, TimeSinceEpoch,
 };
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures::StreamExt as _;
@@ -30,6 +31,8 @@ pub struct CaptureOptions {
     pub known_ids: HashSet<String>,
     /// X handle this archive belongs to; a sync signed in as anyone else is refused.
     pub expected_account: Option<String>,
+    /// `auth_token` cookie copied from a browser that is already signed in.
+    pub auth_token: Option<String>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -119,6 +122,24 @@ async fn run(
         Some(page) => page,
         None => browser.new_page("about:blank").await?,
     };
+
+    if let Some(token) = &options.auth_token {
+        progress("Applying the copied X login…".into(), 0);
+        page.goto("https://x.com/robots.txt").await?;
+        let expires = chrono::Utc::now().timestamp() as f64 + 365.0 * 24.0 * 3600.0;
+        let cookie = CookieParam::builder()
+            .name("auth_token")
+            .value(token.trim())
+            .domain(".x.com")
+            .path("/")
+            .secure(true)
+            .http_only(true)
+            .same_site(CookieSameSite::None)
+            .expires(TimeSinceEpoch::new(expires))
+            .build()
+            .map_err(|error| anyhow!(error))?;
+        page.set_cookie(cookie).await?;
+    }
 
     progress("Checking the X session…".into(), 0);
     page.goto("https://x.com/home").await?;

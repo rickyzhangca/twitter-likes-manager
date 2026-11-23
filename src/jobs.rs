@@ -17,6 +17,8 @@ pub enum Job {
     Sync {
         incremental: bool,
         max_likes: Option<usize>,
+        /// Copied `auth_token` cookie, for accounts that can't sign in again.
+        auth_token: Option<String>,
     },
     DownloadMissing,
     Rebuild,
@@ -132,7 +134,8 @@ impl Jobs {
             Job::Sync {
                 incremental,
                 max_likes,
-            } => self.sync(&store, incremental, max_likes).await,
+                auth_token,
+            } => self.sync(&store, incremental, max_likes, auth_token).await,
             Job::DownloadMissing => {
                 let (saved, failed, gone) = self.download_missing(&store).await?;
                 Ok(format!(
@@ -164,9 +167,12 @@ impl Jobs {
         store: &Store,
         incremental: bool,
         max_likes: Option<usize>,
+        auth_token: Option<String>,
     ) -> Result<String> {
         let log_id = store.begin_sync_log()?;
-        let result = self.sync_inner(store, incremental, max_likes).await;
+        let result = self
+            .sync_inner(store, incremental, max_likes, auth_token)
+            .await;
         let (status, message, seen, new) = match &result {
             Ok((message, seen, new)) => ("completed", message.clone(), *seen, *new),
             Err(error) => ("failed", format!("{error:#}"), 0, 0),
@@ -180,6 +186,7 @@ impl Jobs {
         store: &Store,
         incremental: bool,
         max_likes: Option<usize>,
+        auth_token: Option<String>,
     ) -> Result<(String, usize, usize)> {
         let capture = capture::capture_likes(
             CaptureOptions {
@@ -189,6 +196,7 @@ impl Jobs {
                 incremental,
                 known_ids: store.known_like_ids()?,
                 expected_account: store.account()?,
+                auth_token,
                 cancel: self.cancel.clone(),
             },
             |message, captured| {
