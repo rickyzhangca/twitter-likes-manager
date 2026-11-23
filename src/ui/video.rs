@@ -1,4 +1,4 @@
-//! Muted inline video playback. GPUI has no video element, so frames are
+//! Inline video playback. GPUI has no video element, so frames are
 //! decoded by an `ffmpeg` child process (real-time paced, fixed size, BGRA)
 //! and shown as images. Clicking the tile still opens the file with sound.
 
@@ -23,6 +23,8 @@ pub struct VideoPlayer {
     frame: Option<Arc<RenderImage>>,
     shared: Arc<Mutex<Shared>>,
     child: Child,
+    /// `ffplay` playing the sound track, when sound is on.
+    audio: Option<Child>,
     finished: bool,
 }
 
@@ -46,7 +48,7 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
 }
 
 impl VideoPlayer {
-    pub fn start(ffmpeg: &Path, path: &Path, looped: bool) -> Option<Self> {
+    pub fn start(ffmpeg: &Path, path: &Path, looped: bool, sound: bool) -> Option<Self> {
         let filter = format!(
             "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,\
              pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,format=bgra"
@@ -68,6 +70,45 @@ impl VideoPlayer {
             .spawn()
             .ok()?;
 
+        // Sound comes from a separate ffplay started at the same moment; both run in real time.
+        let ffplay = ffmpeg.with_file_name("ffplay");
+        let audio = (sound && ffplay.exists())
+            .then(|| {
+                let mut command = Command::new(&ffplay);
+                command.args(["-nodisp", "-autoexit", "-vn", "-loglevel", "quiet"]);
+                if looped {
+                    command.args(["-loop", "0"]);
+                }
+                command
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+            .flatten();
+        if let Some(audio) = &audio {
+            // If the app quits without dropping the player, don't leave sound playing.
+            let script = format!(
+                "while kill -0 {app} 2>/dev/null && kill -0 {audio} 2>/dev/null; do sleep 1; done; kill {audio} 2>/dev/null",
+                app = std::process::id(),
+                audio = audio.id()
+            );
+            if let Ok(mut watchdog) = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                // Reap it when it exits so it doesn't linger as a zombie.
+                std::thread::spawn(move || {
+                    let _ = watchdog.wait();
+                });
+            }
+        }
+
         let mut stdout = child.stdout.take()?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let writer = shared.clone();
@@ -88,6 +129,7 @@ impl VideoPlayer {
             frame: None,
             shared,
             child,
+            audio,
             finished: false,
         })
     }
@@ -135,5 +177,9 @@ impl Drop for VideoPlayer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(audio) = &mut self.audio {
+            let _ = audio.kill();
+            let _ = audio.wait();
+        }
     }
 }

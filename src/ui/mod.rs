@@ -96,6 +96,8 @@ pub struct AppView {
     /// Videos auto-scroll already waited for (so it moves on past them).
     played: HashSet<PathBuf>,
     autoscroll: bool,
+    /// Autoplayed videos play their sound.
+    sound: bool,
     frame_count: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -188,6 +190,7 @@ impl AppView {
             player: None,
             played: HashSet::new(),
             autoscroll: false,
+            sound: true,
             frame_count: 0,
             _subscriptions: vec![subscription],
         };
@@ -351,7 +354,7 @@ impl AppView {
             player.stop(window, cx);
         }
         if let Some(path) = wanted {
-            self.player = VideoPlayer::start(&ffmpeg, &path, !self.autoscroll);
+            self.player = VideoPlayer::start(&ffmpeg, &path, !self.autoscroll, self.sound);
         }
         true
     }
@@ -850,6 +853,21 @@ impl AppView {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_query(|q| q.newest_first = !q.newest_first, cx)
+                    })),
+            )
+            .child(
+                Button::new("sound")
+                    .small()
+                    .map(|b| if self.sound { b.primary() } else { b.outline() })
+                    .label(if self.sound { "Sound on" } else { "Muted" })
+                    .tooltip("Play the sound of autoplayed videos")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.sound = !this.sound;
+                        // Restart the current video with or without sound.
+                        if let Some(player) = this.player.take() {
+                            player.stop(window, cx);
+                        }
+                        cx.notify();
                     })),
             )
             .child(
