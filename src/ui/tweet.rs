@@ -18,6 +18,12 @@ use crate::store::{MediaView, TweetView};
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type TagAction = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
+/// The video currently playing inline: its local file and latest frame.
+pub struct NowPlaying {
+    pub path: PathBuf,
+    pub frame: std::sync::Arc<RenderImage>,
+}
+
 pub struct RowActions {
     pub edit_tags: Action,
     pub delete: Action,
@@ -27,7 +33,12 @@ pub struct RowActions {
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>"]+[^\s<>".,;:!?)\]}'"]"#).expect("valid regex"));
 
-pub fn tweet_row(tweet: &TweetView, actions: RowActions, cx: &App) -> AnyElement {
+pub fn tweet_row(
+    tweet: &TweetView,
+    actions: RowActions,
+    playing: Option<&NowPlaying>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let id = tweet.id.clone();
     let url = tweet.url.clone();
@@ -117,11 +128,11 @@ pub fn tweet_row(tweet: &TweetView, actions: RowActions, cx: &App) -> AnyElement
         .child(header)
         .children(reply_context(tweet, cx))
         .children(rich_text(&tweet.text, &format!("text-{id}"), cx))
-        .children(media_block(&tweet.media, &id, px(360.), cx))
+        .children(media_block(&tweet.media, &id, px(360.), playing, cx))
         .children(card_block(tweet, cx));
 
     if let Some(quoted) = &tweet.quoted {
-        body = body.child(quoted_block(quoted, cx));
+        body = body.child(quoted_block(quoted, playing, cx));
     }
 
     if !tweet.tags.is_empty() {
@@ -166,7 +177,7 @@ pub fn tweet_row(tweet: &TweetView, actions: RowActions, cx: &App) -> AnyElement
         .into_any_element()
 }
 
-fn quoted_block(tweet: &TweetView, cx: &App) -> AnyElement {
+fn quoted_block(tweet: &TweetView, playing: Option<&NowPlaying>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let url = tweet.url.clone();
     v_flex()
@@ -214,6 +225,7 @@ fn quoted_block(tweet: &TweetView, cx: &App) -> AnyElement {
             &tweet.media,
             &format!("q{}", tweet.id),
             px(240.),
+            playing,
             cx,
         ))
         .into_any_element()
@@ -302,6 +314,7 @@ fn media_block(
     media: &[MediaView],
     id: &str,
     single_height: Pixels,
+    playing: Option<&NowPlaying>,
     cx: &App,
 ) -> Option<AnyElement> {
     if media.is_empty() {
@@ -314,6 +327,7 @@ fn media_block(
             &format!("{id}-m0"),
             single_height,
             ObjectFit::Contain,
+            playing,
             cx,
         ));
     }
@@ -328,6 +342,7 @@ fn media_block(
                     &format!("{id}-m{}", row * 2 + col),
                     tile_height,
                     ObjectFit::Cover,
+                    playing,
                     cx,
                 ))
             }))
@@ -335,7 +350,14 @@ fn media_block(
     Some(v_flex().gap_1().children(rows).into_any_element())
 }
 
-fn media_tile(media: &MediaView, id: &str, height: Pixels, fit: ObjectFit, cx: &App) -> AnyElement {
+fn media_tile(
+    media: &MediaView,
+    id: &str,
+    height: Pixels,
+    fit: ObjectFit,
+    playing: Option<&NowPlaying>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let is_video = media.kind != MediaKind::Photo;
     let preview: Option<PathBuf> = if is_video {
@@ -361,19 +383,30 @@ fn media_tile(media: &MediaView, id: &str, height: Pixels, fit: ObjectFit, cx: &
             None => cx.open_url(&remote),
         });
 
-    tile = match preview {
-        Some(path) => tile.child(
+    let frame = playing
+        .filter(|now| is_video && media.local.as_deref() == Some(now.path.as_path()))
+        .map(|now| now.frame.clone());
+    let is_playing = frame.is_some();
+
+    tile = match (frame, preview) {
+        (Some(frame), _) => tile.bg(black()).child(
+            img(frame)
+                .size_full()
+                .rounded_lg()
+                .object_fit(ObjectFit::Contain),
+        ),
+        (None, Some(path)) => tile.child(
             img(path)
                 .size_full()
                 .rounded_lg()
                 .object_fit(fit)
                 .with_fallback(move || placeholder("Image unavailable", muted)),
         ),
-        None if is_video => tile,
-        None => tile.child(placeholder("Not downloaded — click to open on X", muted)),
+        (None, None) if is_video => tile,
+        (None, None) => tile.child(placeholder("Not downloaded — click to open on X", muted)),
     };
 
-    if is_video {
+    if is_video && !is_playing {
         tile = tile.child(
             div()
                 .absolute()

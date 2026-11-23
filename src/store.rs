@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::parse::{self, Card, MediaKind, ParsedCapture, ParsedTweet};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const X_ARCHIVE_AUTHOR_ID: &str = "x-data-archive-unknown";
 
 pub struct Store {
@@ -21,47 +21,46 @@ pub struct Store {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortOrder {
+pub enum SortKey {
+    /// When you liked it (Likes timeline order).
     #[default]
-    LikedNewest,
-    LikedOldest,
-    PostedNewest,
-    PostedOldest,
+    Liked,
+    /// When the tweet was posted.
+    Posted,
 }
 
-impl SortOrder {
-    pub const ALL: [SortOrder; 4] = [
-        Self::LikedNewest,
-        Self::LikedOldest,
-        Self::PostedNewest,
-        Self::PostedOldest,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LikedNewest => "Liked · newest",
-            Self::LikedOldest => "Liked · oldest",
-            Self::PostedNewest => "Posted · newest",
-            Self::PostedOldest => "Posted · oldest",
-        }
-    }
-
-    fn sql(self) -> &'static str {
-        match self {
-            Self::LikedNewest => "t.like_sort_index DESC, t.imported_at DESC, t.rowid ASC",
-            Self::LikedOldest => "t.like_sort_index ASC, t.imported_at ASC, t.rowid DESC",
-            Self::PostedNewest => "t.created_at DESC, t.id DESC",
-            Self::PostedOldest => "t.created_at ASC, t.id ASC",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TweetQuery {
     pub search: String,
     pub tag: Option<String>,
     pub media_only: bool,
-    pub sort: SortOrder,
+    pub chinese_only: bool,
+    pub sort: SortKey,
+    pub newest_first: bool,
+}
+
+impl Default for TweetQuery {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            tag: None,
+            media_only: false,
+            chinese_only: false,
+            sort: SortKey::Liked,
+            newest_first: true,
+        }
+    }
+}
+
+impl TweetQuery {
+    fn order_sql(&self) -> &'static str {
+        match (self.sort, self.newest_first) {
+            (SortKey::Liked, true) => "t.like_sort_index DESC, t.imported_at DESC, t.rowid ASC",
+            (SortKey::Liked, false) => "t.like_sort_index ASC, t.imported_at ASC, t.rowid DESC",
+            (SortKey::Posted, true) => "t.created_at DESC, t.id DESC",
+            (SortKey::Posted, false) => "t.created_at ASC, t.id ASC",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +266,7 @@ impl Store {
                 ("card_json", "TEXT"),
                 ("card_image_local_path", "TEXT"),
                 ("raw_json", "TEXT"),
+                ("lang", "TEXT"),
             ],
         )?;
         add_missing_columns(
@@ -301,6 +301,7 @@ impl Store {
         relativize_paths(&tx, "tweets", "id", "card_image_local_path")?;
 
         ensure_fts(&tx)?;
+        fill_lang(&tx)?;
 
         if has_tweets && !had_sort_index {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM tweets", [], |row| row.get(0))?;
@@ -384,6 +385,10 @@ impl Store {
             args.push(tag.clone());
         }
 
+        if query.chinese_only {
+            sql.push_str(" AND t.lang = 'zh'");
+        }
+
         if query.media_only {
             sql.push_str(
                 " AND EXISTS (SELECT 1 FROM media m WHERE m.tweet_id IN (t.id, t.quoted_tweet_id))",
@@ -391,7 +396,7 @@ impl Store {
         }
 
         sql.push_str(" ORDER BY ");
-        sql.push_str(query.sort.sql());
+        sql.push_str(query.order_sql());
 
         let mut stmt = self.conn.prepare(&sql)?;
         let ids = stmt
@@ -825,8 +830,8 @@ impl Store {
             // like.js is newest first with no like time: keep its order, below synced likes.
             let sort_index = format!("{:0>20}", total - index);
             tx.execute(
-                "INSERT INTO tweets (id, author_id, url, text, imported_at, created_at, state, source, like_sort_index)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'archive-only', 'like', ?7)",
+                "INSERT INTO tweets (id, author_id, url, text, imported_at, created_at, state, source, like_sort_index, lang)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'archive-only', 'like', ?7, ?8)",
                 params![
                     id,
                     X_ARCHIVE_AUTHOR_ID,
@@ -834,7 +839,8 @@ impl Store {
                     parse::decode_html_entities(text),
                     now,
                     parse::snowflake_time(id).unwrap_or_else(|| now.clone()),
-                    sort_index
+                    sort_index,
+                    effective_lang(None, text)
                 ],
             )?;
             added += 1;
@@ -1035,8 +1041,8 @@ fn upsert_tweet(
         "INSERT INTO tweets (
            id, author_id, url, text, imported_at, created_at, state, like_count, reply_count, source,
            quoted_tweet_id, like_sort_index, last_seen_at, in_reply_to_status_id, in_reply_to_username,
-           card_json, raw_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+           card_json, raw_json, lang
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
            author_id = excluded.author_id,
            url = excluded.url,
@@ -1052,7 +1058,8 @@ fn upsert_tweet(
            in_reply_to_status_id = excluded.in_reply_to_status_id,
            in_reply_to_username = excluded.in_reply_to_username,
            card_json = excluded.card_json,
-           raw_json = excluded.raw_json",
+           raw_json = excluded.raw_json,
+           lang = excluded.lang",
     )?
     .execute(params![
         tweet.id,
@@ -1072,6 +1079,7 @@ fn upsert_tweet(
         tweet.in_reply_to_username,
         tweet.card.as_ref().map(|card| serde_json::to_string(card).unwrap_or_default()),
         tweet.raw_json,
+        effective_lang(tweet.lang.as_deref(), &tweet.text),
     ])?;
 
     // Never delete or reset media rows: the local copy may be the only one left.
@@ -1094,6 +1102,42 @@ fn upsert_tweet(
             media.position,
             media.poster_url
         ])?;
+    }
+    Ok(())
+}
+
+/// X's language tag, or a guess from the text when X had none
+/// (`und`, hashtag/emoji-only `qme`, archive-only rows without raw JSON).
+pub fn effective_lang(x_lang: Option<&str>, text: &str) -> Option<String> {
+    const NO_LANGUAGE: [&str; 8] = ["und", "qme", "qam", "qct", "qht", "qst", "zxx", "art"];
+    if let Some(lang) = x_lang.filter(|lang| !NO_LANGUAGE.contains(lang)) {
+        return Some(lang.to_owned());
+    }
+    let (mut han, mut kana, mut hangul) = (0, 0, 0);
+    for c in text.chars() {
+        match c as u32 {
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF => han += 1,
+            0x3040..=0x30FF => kana += 1,
+            0xAC00..=0xD7AF => hangul += 1,
+            _ => {}
+        }
+    }
+    if han >= 2 && kana == 0 && hangul == 0 {
+        return Some("zh".into());
+    }
+    x_lang.map(str::to_owned)
+}
+
+/// Fills `tweets.lang` for rows written before the column existed.
+fn fill_lang(conn: &Connection) -> Result<()> {
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut stmt = conn.prepare("SELECT id, text, json_extract(raw_json, '$.legacy.lang') FROM tweets WHERE lang IS NULL")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut update = conn.prepare("UPDATE tweets SET lang = ?1 WHERE id = ?2")?;
+    for (id, text, x_lang) in rows {
+        update.execute(params![effective_lang(x_lang.as_deref(), &text), id])?;
     }
     Ok(())
 }

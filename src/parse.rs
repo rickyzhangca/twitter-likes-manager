@@ -87,6 +87,8 @@ pub struct ParsedTweet {
     pub card: Option<Card>,
     pub media: Vec<ParsedMedia>,
     pub quoted_tweet: Option<Box<ParsedTweet>>,
+    /// Language X detected (`legacy.lang`), e.g. "zh", "en", "und".
+    pub lang: Option<String>,
     pub raw_json: String,
 }
 
@@ -273,6 +275,7 @@ pub fn parse_tweet_result(result: &Value, depth: usize) -> Option<ParsedTweet> {
             .map(str::to_owned),
         card: parse_card(tweet),
         media: extract_media(legacy, &id),
+        lang: legacy["lang"].as_str().map(str::to_owned),
         raw_json: tweet.to_string(),
         id,
         author_id,

@@ -1,5 +1,6 @@
 mod image_cache;
 mod tweet;
+mod video;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,9 +23,12 @@ use gpui_kit::*;
 
 use crate::jobs::{Job, JobStatus, Jobs};
 use crate::profiles::{Profile, Profiles};
+use crate::store::SortKey;
 use crate::store::{Stats, Store, SyncLogEntry, TagCount, TweetQuery, TweetView};
 use image_cache::LruImageCache;
-use tweet::{RowActions, format_count, short_date};
+use std::collections::HashSet;
+use tweet::{NowPlaying, RowActions, format_count, short_date};
+use video::VideoPlayer;
 
 actions!(app, [Quit]);
 
@@ -84,6 +88,13 @@ pub struct AppView {
     load_error: Option<String>,
     _search_debounce: Option<Task<()>>,
     _poll: Task<()>,
+    _frames: Task<()>,
+    ffmpeg: Option<PathBuf>,
+    player: Option<VideoPlayer>,
+    /// Videos auto-scroll already waited for (so it moves on past them).
+    played: HashSet<PathBuf>,
+    autoscroll: bool,
+    frame_count: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -110,6 +121,20 @@ impl AppView {
                     }));
                 }
             });
+
+        let frames = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| this.frame_tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -150,6 +175,12 @@ impl AppView {
             load_error: None,
             _search_debounce: None,
             _poll: poll,
+            _frames: frames,
+            ffmpeg: video::ffmpeg_path(),
+            player: None,
+            played: HashSet::new(),
+            autoscroll: false,
+            frame_count: 0,
             _subscriptions: vec![subscription],
         };
         view.reload_all(cx);
@@ -209,6 +240,127 @@ impl AppView {
         Some(tweet)
     }
 
+    // ---- video & auto-scroll ----------------------------------------------
+
+    /// ~30 fps: advances auto-scroll, picks the main visible video, shows new frames.
+    fn frame_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame_count += 1;
+        let mut changed = false;
+
+        if self.page != Page::Likes || self.ids.is_empty() {
+            self.autoscroll = false;
+            if let Some(player) = self.player.take() {
+                player.stop(window, cx);
+            }
+            return;
+        }
+
+        let waiting_for_video = self
+            .player
+            .as_ref()
+            .is_some_and(|player| !player.finished());
+        if self.autoscroll && !waiting_for_video {
+            self.list.scroll_by(px(2.5));
+            changed = true;
+            if self.list.is_scrolled_to_end() == Some(true) {
+                self.autoscroll = false;
+            }
+        }
+
+        if self.frame_count.is_multiple_of(3) {
+            changed |= self.update_main_video(window, cx);
+        }
+
+        if let Some(player) = &mut self.player {
+            changed |= player.pump(window, cx);
+            if player.finished() {
+                if let Some(player) = self.player.take() {
+                    self.played.insert(player.path.clone());
+                    player.stop(window, cx);
+                }
+                changed = true;
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// The video in the most central, mostly visible row; starts or stops playback.
+    fn update_main_video(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            return false;
+        };
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        let center = viewport.center().y;
+        let first = self.list.logical_scroll_top().item_ix;
+        let mut best: Option<(Pixels, PathBuf)> = None;
+
+        for ix in first..(first + 12).min(self.ids.len()) {
+            let Some(bounds) = self.list.bounds_for_item(ix) else {
+                break;
+            };
+            if bounds.top() > viewport.bottom() {
+                break;
+            }
+            let visible = bounds.bottom().min(viewport.bottom()) - bounds.top().max(viewport.top());
+            let needed = bounds.size.height.min(viewport.size.height) * 0.6;
+            if visible < needed {
+                continue;
+            }
+            // While auto-scrolling, wait until the row has moved into the upper part.
+            if self.autoscroll && bounds.top() > viewport.top() + viewport.size.height * 0.35 {
+                continue;
+            }
+            let Some(tweet) = self.tweet_at(ix) else {
+                continue;
+            };
+            let video = tweet
+                .media
+                .iter()
+                .chain(tweet.quoted.iter().flat_map(|quoted| quoted.media.iter()))
+                .find(|media| media.kind != crate::parse::MediaKind::Photo)
+                .and_then(|media| media.local.clone());
+            let Some(path) = video else { continue };
+            if self.autoscroll && self.played.contains(&path) {
+                continue;
+            }
+            let distance = (bounds.center().y - center).abs();
+            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
+                best = Some((distance, path));
+            }
+        }
+
+        let wanted = best.map(|(_, path)| path);
+        if self.player.as_ref().map(|player| &player.path) == wanted.as_ref() {
+            return false;
+        }
+        if let Some(player) = self.player.take() {
+            player.stop(window, cx);
+        }
+        if let Some(path) = wanted {
+            self.player = VideoPlayer::start(&ffmpeg, &path, !self.autoscroll);
+        }
+        true
+    }
+
+    fn set_autoscroll(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autoscroll == on {
+            return;
+        }
+        self.autoscroll = on;
+        self.played.clear();
+        // Restart the current video without looping so auto-scroll can wait for its end.
+        if let Some(player) = self.player.take() {
+            player.stop(window, cx);
+        }
+        cx.notify();
+    }
+
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.jobs.status();
         let changed = status.archive_version != self.status.archive_version;
@@ -248,6 +400,7 @@ impl AppView {
     // ---- profiles ---------------------------------------------------------
 
     fn switch_profile(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.autoscroll = false;
         if profile == self.profile {
             self.page = Page::Likes;
             cx.notify();
@@ -596,14 +749,7 @@ impl AppView {
 
     fn render_likes(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let sort = self.query.sort;
-        let next_sort = crate::store::SortOrder::ALL[(crate::store::SortOrder::ALL
-            .iter()
-            .position(|s| *s == sort)
-            .unwrap_or(0)
-            + 1)
-            % 4];
-
+        let query = self.query.clone();
         let toolbar = h_flex()
             .gap_2()
             .px_5()
@@ -618,13 +764,95 @@ impl AppView {
                 ),
             )
             .child(
-                Button::new("sort")
+                Button::new("chinese")
+                    .small()
+                    .map(|b| {
+                        if query.chinese_only {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        }
+                    })
+                    .label("中文")
+                    .tooltip("Only Chinese tweets")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_query(|q| q.chinese_only = !q.chinese_only, cx)
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("sort-liked")
+                            .small()
+                            .map(|b| {
+                                if query.sort == SortKey::Liked {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                }
+                            })
+                            .label("Liked")
+                            .tooltip("Order by when you liked it")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_query(|q| q.sort = SortKey::Liked, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("sort-posted")
+                            .small()
+                            .map(|b| {
+                                if query.sort == SortKey::Posted {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                }
+                            })
+                            .label("Posted")
+                            .tooltip("Order by tweet time")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_query(|q| q.sort = SortKey::Posted, cx)
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("direction")
                     .outline()
                     .small()
-                    .label(sort.label())
-                    .tooltip("Change order")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_query(|q| q.sort = next_sort, cx)
+                    .icon(if query.newest_first {
+                        IconName::SortDescending
+                    } else {
+                        IconName::SortAscending
+                    })
+                    .label(if query.newest_first {
+                        "Newest first"
+                    } else {
+                        "Oldest first"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_query(|q| q.newest_first = !q.newest_first, cx)
+                    })),
+            )
+            .child(
+                Button::new("autoscroll")
+                    .small()
+                    .map(|b| {
+                        if self.autoscroll {
+                            b.primary()
+                        } else {
+                            b.outline()
+                        }
+                    })
+                    .icon(if self.autoscroll {
+                        IconName::Pause
+                    } else {
+                        IconName::Play
+                    })
+                    .label("Auto-scroll")
+                    .tooltip("Scroll slowly; waits for videos. Any manual scroll stops it.")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let on = !this.autoscroll;
+                        this.set_autoscroll(on, window, cx)
                     })),
             );
 
@@ -634,6 +862,9 @@ impl AppView {
         }
         if self.query.media_only {
             subtitle.push_str(" with media");
+        }
+        if self.query.chinese_only {
+            subtitle.push_str(" in Chinese");
         }
 
         let content: AnyElement = if let Some(error) = &self.load_error {
@@ -665,6 +896,10 @@ impl AppView {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
+                    // Any manual scroll takes over from auto-scroll.
+                    this.set_autoscroll(false, window, cx);
+                }))
                 .child(image_cache(self.images.clone()).size_full().child(list))
                 .child(
                     div()
@@ -694,6 +929,12 @@ impl AppView {
     }
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let playing = self.player.as_ref().and_then(|player| {
+            Some(NowPlaying {
+                path: player.path.clone(),
+                frame: player.frame()?,
+            })
+        });
         let Some(tweet) = self.tweet_at(ix) else {
             return div().h(px(1.)).into_any_element();
         };
@@ -724,12 +965,12 @@ impl AppView {
             .w_full()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(720.))
-                    .child(tweet::tweet_row(&tweet, actions, cx)),
-            )
+            .child(div().w_full().max_w(px(720.)).child(tweet::tweet_row(
+                &tweet,
+                actions,
+                playing.as_ref(),
+                cx,
+            )))
             .into_any_element()
     }
 
