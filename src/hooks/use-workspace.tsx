@@ -10,10 +10,13 @@ import {
 	useState,
 } from "react";
 
+import { toast } from "sonner";
+
 import type {
 	ArchiveSnapshot,
 	DesktopAppState,
 	SortOrder,
+	SyncMode,
 	SyncStartOptions,
 	SyncState,
 } from "@/types/desktop";
@@ -21,6 +24,7 @@ import type {
 export const defaultSyncLimit = 200;
 
 const syncLimitStorageKey = "tlm.sync-limit";
+const syncModeStorageKey = "tlm.sync-mode";
 
 const browserPreviewState: DesktopAppState = {
 	runtime: "browser",
@@ -62,6 +66,7 @@ const browserPreviewArchive: ArchiveSnapshot = {
 		authorCount: 0,
 		mediaCount: 0,
 		latestImportedAt: null,
+		pendingMediaCount: 0,
 	},
 	tags: [],
 	tweets: [],
@@ -101,6 +106,11 @@ type WorkspaceContextValue = {
 	handleSetArchivePage: (page: number) => void;
 	handleStartSync: () => Promise<void>;
 	handleRetryFailedMediaForRun: (runId: string) => Promise<void>;
+	handleStartMediaDownload: () => Promise<void>;
+	handleRebuildArchive: () => Promise<void>;
+	handleExportArchive: () => Promise<void>;
+	handleImportXArchiveLikes: () => Promise<void>;
+	activeMaintenanceTask: MaintenanceTask | null;
 	isLoadingArchive: boolean;
 	isOpeningDataDir: boolean;
 	isResumingSync: boolean;
@@ -111,9 +121,13 @@ type WorkspaceContextValue = {
 	setArchiveTagFilters: (tags: string[]) => void;
 	setBridgeStatus: (value: string) => void;
 	setSyncLimitInput: (value: string) => void;
+	setSyncMode: (mode: SyncMode) => void;
 	syncLimitInput: string;
+	syncMode: SyncMode;
 	syncState: SyncState;
 };
+
+export type MaintenanceTask = "media" | "rebuild" | "export" | "import";
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
@@ -133,8 +147,28 @@ function normalizeSyncLimit(value: string) {
 	return parsedValue;
 }
 
+function readStorage(key: string) {
+	try {
+		return window.localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+function writeStorage(key: string, value: string) {
+	try {
+		window.localStorage.setItem(key, value);
+	} catch {
+		// Storage can be unavailable; the setting just won't be remembered.
+	}
+}
+
+function loadStoredSyncMode(): SyncMode {
+	return readStorage(syncModeStorageKey) === "full" ? "full" : "incremental";
+}
+
 function loadStoredSyncLimit() {
-	const storedValue = window.localStorage.getItem(syncLimitStorageKey);
+	const storedValue = readStorage(syncLimitStorageKey);
 
 	if (!storedValue) {
 		return String(defaultSyncLimit);
@@ -207,6 +241,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 	const [syncLimitInput, setSyncLimitInput] = useState(() =>
 		loadStoredSyncLimit(),
 	);
+	const [syncMode, setSyncModeState] = useState<SyncMode>(() =>
+		loadStoredSyncMode(),
+	);
+	const [activeMaintenanceTask, setActiveMaintenanceTask] =
+		useState<MaintenanceTask | null>(null);
 	const deferredArchiveSearch = useDeferredValue(archiveSearchInput.trim());
 	const [archivePage, setArchivePage] = useState(1);
 	const [archiveSortOrder, setArchiveSortOrderState] = useState<SortOrder>("desc");
@@ -378,10 +417,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 			const normalizedMaxTweets = normalizeSyncLimit(syncLimitInput);
 			const options: SyncStartOptions = {
 				maxTweets: normalizedMaxTweets,
+				mode: syncMode,
 			};
 			const nextSyncState = await window.twitterLikesDesktop.startSync(options);
 			setSyncState(nextSyncState);
-			window.localStorage.setItem(
+			writeStorage(
 				syncLimitStorageKey,
 				normalizedMaxTweets === Infinity
 					? "unlimited"
@@ -449,6 +489,89 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 		} finally {
 			setIsRetryingFailedMedia(false);
 		}
+	}
+
+	function setSyncMode(mode: SyncMode) {
+		setSyncModeState(mode);
+		writeStorage(syncModeStorageKey, mode);
+	}
+
+	async function reloadArchive() {
+		const nextArchive = await loadDesktopArchiveSnapshot({
+			page: archivePage,
+			search: deferredArchiveSearch,
+			tagFilters: archiveTagFilters,
+			sortOrder: archiveSortOrder,
+		});
+		startTransition(() => {
+			setArchive(nextArchive);
+		});
+	}
+
+	async function runMaintenanceTask(
+		task: MaintenanceTask,
+		action: (bridge: NonNullable<Window["twitterLikesDesktop"]>) => Promise<string | null>,
+	) {
+		const desktopBridge = window.twitterLikesDesktop;
+
+		if (!desktopBridge) {
+			setBridgeStatus("This action is only available in the Electron shell.");
+			return;
+		}
+
+		setActiveMaintenanceTask(task);
+
+		try {
+			const message = await action(desktopBridge);
+
+			if (message) {
+				setBridgeStatus(message);
+				toast.success(message);
+			}
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			setBridgeStatus(`Action failed: ${message}`);
+			toast.error(message);
+		} finally {
+			setActiveMaintenanceTask(null);
+		}
+	}
+
+	async function handleStartMediaDownload() {
+		await runMaintenanceTask("media", async (bridge) => {
+			setSyncState(await bridge.startMediaDownload());
+			return "Started downloading missing files.";
+		});
+	}
+
+	async function handleRebuildArchive() {
+		await runMaintenanceTask("rebuild", async (bridge) => {
+			const result = await bridge.rebuildArchive();
+			await reloadArchive();
+			return `Rebuilt the archive from ${result.captureCount} saved capture${result.captureCount === 1 ? "" : "s"} (${result.importedCount} imported, ${result.reparsedCount} re-parsed).`;
+		});
+	}
+
+	async function handleExportArchive() {
+		await runMaintenanceTask("export", async (bridge) => {
+			const result = await bridge.exportArchive();
+			return result
+				? `Exported ${result.tweetCount} likes to ${result.directory}.`
+				: null;
+		});
+	}
+
+	async function handleImportXArchiveLikes() {
+		await runMaintenanceTask("import", async (bridge) => {
+			const result = await bridge.importXArchiveLikes();
+
+			if (!result) {
+				return null;
+			}
+
+			await reloadArchive();
+			return `Added ${result.addedCount} of ${result.totalCount} likes from like.js (${result.skippedCount} were already archived or removed).`;
+		});
 	}
 
 	async function handleSaveTweetTags(tweetId: string, tagNames: string[]) {
@@ -653,6 +776,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 				handleResumeSync,
 				handleSaveTweetTags,
 				handleRetryFailedMediaForRun,
+				handleStartMediaDownload,
+				handleRebuildArchive,
+				handleExportArchive,
+				handleImportXArchiveLikes,
+				activeMaintenanceTask,
 				handleSetArchivePage,
 				handleStartSync,
 				isLoadingArchive,
@@ -665,7 +793,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 				setArchiveTagFilters,
 				setBridgeStatus,
 				setSyncLimitInput,
+				setSyncMode,
 				syncLimitInput,
+				syncMode,
 				syncState,
 			}}
 		>

@@ -1,9 +1,10 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 import { type BrowserContext, chromium, type Page } from "playwright";
 
-import type { SyncPhase } from "../src/types/desktop";
+import type { SyncMode, SyncPhase } from "../src/types/desktop";
+import { extractLikedTweetIds, isLikesTimelineUrl } from "./likes-import";
 
 type SyncProgress = {
 	phase: SyncPhase;
@@ -19,24 +20,29 @@ type PlaywrightSyncOptions = {
 
 type SyncCaptureOptions = {
 	maxTweets: number;
-};
-
-type CapturedResponse = {
-	url: string;
-	status: number;
-	contentType: string;
-	body: string;
+	mode: SyncMode;
+	/** Like ids already in the archive (incremental mode stops when it reaches them). */
+	knownLikeIds: Set<string>;
+	/** Called once the artifact file exists, so a crash can still import it later. */
+	onArtifactCreated?: (artifactPath: string) => void;
 };
 
 type ProbeResult = {
-	visibleTweetCount: number;
+	capturedTweetCount: number;
+	newTweetCount: number;
 	capturedResponseCount: number;
 	artifactPath: string | null;
+	stopReason: "limit" | "caught-up" | "end-of-timeline" | "max-rounds";
+	interruptedError: string | null;
 };
 
 type SyncRunResult = SyncProgress & {
 	artifactPath: string | null;
+	interruptedError: string | null;
 };
+
+/** How many already-archived likes in a row mean an incremental sync has caught up. */
+const knownLikesStreakToStop = 40;
 
 const homeUrl = "https://x.com/home";
 const loginUrl = "https://x.com/login";
@@ -104,21 +110,30 @@ export class PlaywrightSync {
 			importedCount: 0,
 		});
 
-		const probeResult = await this.captureLikesProbe(page, options.maxTweets);
+		const probeResult = await this.captureLikesProbe(page, options, onProgress);
+		const stopLabel =
+			probeResult.stopReason === "caught-up"
+				? "reached likes that were already archived"
+				: probeResult.stopReason === "limit"
+					? "reached the sync limit"
+					: probeResult.stopReason === "end-of-timeline"
+						? "reached the end of the Likes timeline"
+						: "hit the scroll limit";
 
 		const result = {
 			phase: "completed" as const,
-			message: probeResult.artifactPath
-				? options.maxTweets === Infinity
-					? `Saved ${probeResult.capturedResponseCount} raw Likes responses for all tweets to ${probeResult.artifactPath}.`
-					: `Saved ${probeResult.capturedResponseCount} raw Likes responses for up to ${options.maxTweets} tweets to ${probeResult.artifactPath}.`
-				: "Login session is ready, but no raw Likes responses were captured yet.",
-			scannedCount: probeResult.visibleTweetCount,
+			message: probeResult.interruptedError
+				? `Capture was interrupted after ${probeResult.capturedTweetCount} likes (${probeResult.interruptedError}). Importing what was saved.`
+				: probeResult.artifactPath
+					? `Captured ${probeResult.capturedTweetCount} likes (${probeResult.newTweetCount} new) and ${stopLabel}.`
+					: "Login session is ready, but no raw Likes responses were captured yet.",
+			scannedCount: probeResult.capturedTweetCount,
 			importedCount: 0,
 			artifactPath: probeResult.artifactPath,
+			interruptedError: probeResult.interruptedError,
 		};
 
-		await this.dispose();
+		await this.dispose().catch(() => undefined);
 
 		return result;
 	}
@@ -159,14 +174,45 @@ export class PlaywrightSync {
 
 	private async captureLikesProbe(
 		page: Page,
-		maxTweets: number,
+		options: SyncCaptureOptions,
+		onProgress: (progress: SyncProgress) => Promise<void> | void,
 	): Promise<ProbeResult> {
-		const capturedResponses: CapturedResponse[] = [];
+		const { maxTweets, mode, knownLikeIds } = options;
+		const capturedAt = new Date().toISOString();
 		const seenResponseKeys = new Set<string>();
+		const capturedTweetIds = new Set<string>();
+		let newTweetCount = 0;
+		let knownStreak = 0;
+		let capturedResponseCount = 0;
+		let artifactPath: string | null = null;
+		let interruptedError: string | null = null;
+		let stopReason: ProbeResult["stopReason"] = "max-rounds";
+
+		const appendResponse = (url: string, status: number, body: string) => {
+			if (!artifactPath) {
+				const runDirectory = path.join(
+					this.captureDirectory,
+					capturedAt.replaceAll(":", "-"),
+				);
+				mkdirSync(runDirectory, { recursive: true });
+				artifactPath = path.join(runDirectory, "likes-responses.jsonl");
+				options.onArtifactCreated?.(artifactPath);
+			}
+
+			// One response per line, written immediately: a crash or a closed
+			// window loses at most the response in flight.
+			appendFileSync(
+				artifactPath,
+				`${JSON.stringify({ capturedAt, url, status, body })}\n`,
+				"utf8",
+			);
+			capturedResponseCount += 1;
+		};
+
 		const responseHandler = async (
 			response: Awaited<ReturnType<Page["waitForResponse"]>>,
 		) => {
-			if (!this.isCandidateLikesResponse(response.url())) {
+			if (!isLikesTimelineUrl(response.url())) {
 				return;
 			}
 
@@ -185,13 +231,22 @@ export class PlaywrightSync {
 				}
 
 				seenResponseKeys.add(responseKey);
+				appendResponse(response.url(), response.status(), body);
 
-				capturedResponses.push({
-					url: response.url(),
-					status: response.status(),
-					contentType,
-					body,
-				});
+				for (const tweetId of extractLikedTweetIds(body)) {
+					if (capturedTweetIds.has(tweetId)) {
+						continue;
+					}
+
+					capturedTweetIds.add(tweetId);
+
+					if (knownLikeIds.has(tweetId)) {
+						knownStreak += 1;
+					} else {
+						knownStreak = 0;
+						newTweetCount += 1;
+					}
+				}
 			} catch (error) {
 				const message =
 					error instanceof Error
@@ -212,21 +267,23 @@ export class PlaywrightSync {
 			await page.waitForTimeout(2500);
 
 			let roundsWithoutNewResponses = 0;
-			const maxScrollRounds = Math.max(8, Math.ceil(maxTweets / 20) * 8);
+			const maxScrollRounds = Number.isFinite(maxTweets)
+				? Math.max(8, Math.ceil(maxTweets / 20) * 8)
+				: 20_000;
 
 			for (let round = 0; round < maxScrollRounds; round += 1) {
-				const likesResponsesBeforeScroll =
-					this.countLikesTimelineResponses(capturedResponses);
-				const capturedTweetCountBeforeScroll =
-					this.countCapturedTweetIds(capturedResponses);
-				const visibleTweetCount = await this.countVisibleTweets(page);
-
-				if (
-					Math.max(visibleTweetCount, capturedTweetCountBeforeScroll) >=
-					maxTweets
-				) {
+				if (capturedTweetIds.size >= maxTweets) {
+					stopReason = "limit";
 					break;
 				}
+
+				if (mode === "incremental" && knownStreak >= knownLikesStreakToStop) {
+					stopReason = "caught-up";
+					break;
+				}
+
+				const responsesBeforeScroll = capturedResponseCount;
+				const tweetsBeforeScroll = capturedTweetIds.size;
 
 				await page
 					.locator('article[data-testid="tweet"]')
@@ -237,35 +294,47 @@ export class PlaywrightSync {
 				await page.keyboard.press("End").catch(() => undefined);
 				await page.waitForTimeout(2500);
 
-				const likesResponsesAfterScroll =
-					this.countLikesTimelineResponses(capturedResponses);
-				const capturedTweetCountAfterScroll =
-					this.countCapturedTweetIds(capturedResponses);
-
 				if (
-					likesResponsesAfterScroll > likesResponsesBeforeScroll ||
-					capturedTweetCountAfterScroll > capturedTweetCountBeforeScroll
+					capturedResponseCount > responsesBeforeScroll ||
+					capturedTweetIds.size > tweetsBeforeScroll
 				) {
 					roundsWithoutNewResponses = 0;
+					await onProgress({
+						phase: "capturing-likes",
+						message:
+							mode === "incremental"
+								? `Captured ${capturedTweetIds.size} likes so far (${newTweetCount} new).`
+								: `Captured ${capturedTweetIds.size} likes so far.`,
+						scannedCount: capturedTweetIds.size,
+						importedCount: 0,
+					});
 				} else {
 					roundsWithoutNewResponses += 1;
 
 					if (roundsWithoutNewResponses >= 6) {
+						stopReason = "end-of-timeline";
 						break;
 					}
 				}
+			}
+		} catch (error) {
+			// The window was closed, the network dropped, etc. Keep what was saved.
+			interruptedError = error instanceof Error ? error.message : String(error);
+
+			if (!artifactPath) {
+				throw error;
 			}
 		} finally {
 			page.off("response", responseHandler);
 		}
 
-		const visibleTweetCount = await this.countVisibleTweets(page);
-		const artifactPath = this.writeCapturedResponses(capturedResponses);
-
 		return {
-			visibleTweetCount,
-			capturedResponseCount: capturedResponses.length,
+			capturedTweetCount: capturedTweetIds.size,
+			newTweetCount,
+			capturedResponseCount,
 			artifactPath,
+			stopReason,
+			interruptedError,
 		};
 	}
 
@@ -338,93 +407,6 @@ export class PlaywrightSync {
 		return homeUrl;
 	}
 
-	private isCandidateLikesResponse(url: string) {
-		return (
-			url.includes("/i/api/graphql/") ||
-			url.includes("/i/api/2/") ||
-			url.includes("/i/api/1.1/")
-		);
-	}
-
-	private countLikesTimelineResponses(capturedResponses: CapturedResponse[]) {
-		return capturedResponses.filter((response) =>
-			response.url.includes("/Likes?"),
-		).length;
-	}
-
-	private countCapturedTweetIds(capturedResponses: CapturedResponse[]) {
-		const tweetIds = new Set<string>();
-
-		for (const response of capturedResponses) {
-			if (!response.url.includes("/Likes?")) {
-				continue;
-			}
-
-			try {
-				const body = JSON.parse(response.body) as {
-					data?: {
-						user?: {
-							result?: {
-								timeline?: {
-									timeline?: {
-										instructions?: Array<{
-											entries?: Array<{ entryId?: string }>;
-										}>;
-									};
-								};
-							};
-						};
-					};
-				};
-				const entries =
-					body.data?.user?.result?.timeline?.timeline?.instructions?.flatMap(
-						(instruction) => instruction.entries ?? [],
-					) ?? [];
-
-				for (const entry of entries) {
-					const entryId = entry.entryId ?? "";
-
-					if (entryId.startsWith("tweet-")) {
-						tweetIds.add(entryId.slice("tweet-".length));
-					}
-				}
-			} catch {}
-		}
-
-		return tweetIds.size;
-	}
-
-	private writeCapturedResponses(capturedResponses: CapturedResponse[]) {
-		if (capturedResponses.length === 0) {
-			return null;
-		}
-
-		const runDirectory = path.join(
-			this.captureDirectory,
-			new Date().toISOString().replaceAll(":", "-"),
-		);
-
-		mkdirSync(runDirectory, { recursive: true });
-
-		const artifactPath = path.join(runDirectory, "likes-responses.json");
-
-		writeFileSync(
-			artifactPath,
-			JSON.stringify(
-				{
-					capturedAt: new Date().toISOString(),
-					responseCount: capturedResponses.length,
-					responses: capturedResponses,
-				},
-				null,
-				2,
-			),
-			"utf8",
-		);
-
-		return artifactPath;
-	}
-
 	private async waitForAuthenticatedSession(page: Page) {
 		const startedAt = Date.now();
 
@@ -437,17 +419,5 @@ export class PlaywrightSync {
 		}
 
 		throw new Error("Timed out waiting for an authenticated X session.");
-	}
-
-	private async countVisibleTweets(page: Page) {
-		const articles = page.locator('article[data-testid="tweet"]');
-
-		try {
-			await articles.first().waitFor({ timeout: 8000 });
-		} catch {
-			return 0;
-		}
-
-		return articles.count();
 	}
 }

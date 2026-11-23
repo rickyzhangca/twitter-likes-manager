@@ -2,6 +2,7 @@
 
 import { createFileRoute } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { formatDate, useWorkspace } from "@/hooks/use-workspace";
 
 export const Route = createFileRoute("/sync")({
@@ -10,6 +11,9 @@ export const Route = createFileRoute("/sync")({
 
 function SyncPage() {
 	const {
+		activeMaintenanceTask,
+		archive,
+		handleStartMediaDownload,
 		handleResumeSync,
 		handleRetryFailedMediaForRun,
 		isResumingSync,
@@ -17,10 +21,20 @@ function SyncPage() {
 		handleStartSync,
 		isStartingSync,
 		setSyncLimitInput,
+		setSyncMode,
 		syncLimitInput,
+		syncMode,
 		syncState,
 	} = useWorkspace();
 	const runDetails = syncState.activeRun ?? syncState.resumableRun;
+	const isBusy =
+		Boolean(syncState.activeRun) ||
+		!syncState.canStart ||
+		isStartingSync ||
+		isResumingSync ||
+		isRetryingFailedMedia ||
+		activeMaintenanceTask !== null;
+	const pendingMediaCount = archive.stats.pendingMediaCount;
 
 	return (
 		<div className="grid gap-6">
@@ -30,12 +44,7 @@ function SyncPage() {
 						onClick={() => {
 							void handleStartSync();
 						}}
-						disabled={
-							!syncState.canStart ||
-							isStartingSync ||
-							isResumingSync ||
-							isRetryingFailedMedia
-						}
+						disabled={isBusy}
 					>
 						{isStartingSync
 							? "Starting sync..."
@@ -77,7 +86,47 @@ function SyncPage() {
 								: `Retry ${runDetails.failedMediaCount} failed media`}
 						</Button>
 					) : null}
+					{pendingMediaCount > 0 ? (
+						<Button
+							variant="outline"
+							onClick={() => {
+								void handleStartMediaDownload();
+							}}
+							disabled={isBusy}
+						>
+							{activeMaintenanceTask === "media"
+								? "Starting download..."
+								: `Download ${pendingMediaCount} missing file${pendingMediaCount === 1 ? "" : "s"}`}
+						</Button>
+					) : null}
 				</div>
+			</div>
+
+			<div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+				<div className="grid gap-2 text-sm text-foreground">
+					<span>Sync mode</span>
+					<ButtonGroup aria-label="Sync mode">
+						<Button
+							variant={syncMode === "incremental" ? "default" : "outline"}
+							onClick={() => setSyncMode("incremental")}
+							disabled={isBusy}
+						>
+							New likes only
+						</Button>
+						<Button
+							variant={syncMode === "full" ? "default" : "outline"}
+							onClick={() => setSyncMode("full")}
+							disabled={isBusy}
+						>
+							Full rescan
+						</Button>
+					</ButtonGroup>
+				</div>
+				<p className="max-w-xl text-sm leading-6 text-muted-foreground">
+					{syncMode === "incremental"
+						? "Stops scrolling once it reaches 40 likes in a row that are already archived. Use this for regular syncs."
+						: "Scrolls the whole Likes timeline again to refresh counts and pick up anything an earlier sync missed."}
+				</p>
 			</div>
 
 			<div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -90,12 +139,7 @@ function SyncPage() {
 						inputMode="numeric"
 						placeholder="Unlimited"
 						value={syncLimitInput}
-						disabled={
-							Boolean(syncState.activeRun) ||
-							isStartingSync ||
-							isResumingSync ||
-							isRetryingFailedMedia
-						}
+						disabled={isBusy}
 						onChange={(event) => setSyncLimitInput(event.target.value)}
 						className="w-full min-w-40 border border-border bg-card px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary sm:w-44"
 					/>

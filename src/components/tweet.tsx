@@ -10,6 +10,12 @@ import { useMemo, useState } from "react";
 import { useWorkspace } from "@/hooks/use-workspace";
 import type { ArchiveTweetPreview } from "@/types/desktop";
 import { TweetMediaPreview } from "./tweet-media-preview";
+import {
+	TweetAvatar,
+	TweetCard,
+	TweetReplyContext,
+	TweetText,
+} from "./tweet-parts";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -176,6 +182,7 @@ function TweetTagEditor({ tweet }: { tweet: ArchiveTweetPreview }) {
 
 export const Tweet = ({ tweet }: { tweet: ArchiveTweetPreview }) => {
 	const canEditTags = Boolean(window.twitterLikesDesktop);
+	const isArchiveOnly = tweet.state === "archive-only";
 
 	return (
 		<article
@@ -183,18 +190,15 @@ export const Tweet = ({ tweet }: { tweet: ArchiveTweetPreview }) => {
 			className="p-3 border-b border-border flex flex-col gap-2"
 		>
 			<div className="flex items-center gap-2 text-sm">
-				{tweet.author.avatarUrl ? (
-					<img
-						src={tweet.author.avatarUrl}
-						alt=""
-						className="size-6 shrink-0 rounded-full object-cover"
-						loading="lazy"
-					/>
+				<TweetAvatar author={tweet.author} className="size-6" />
+				{isArchiveOnly ? (
+					<span className="font-medium truncate opacity-60">Unknown author</span>
 				) : (
-					<div className="size-6 bg-foreground opacity-30 rounded-full " />
+					<>
+						<span className="font-medium truncate">{tweet.author.displayName}</span>
+						<span className="opacity-50">@{tweet.author.username}</span>
+					</>
 				)}
-				<span className="font-medium truncate">{tweet.author.displayName}</span>
-				<span className="opacity-50">@{tweet.author.username}</span>
 				<TooltipProvider>
 					<Tooltip>
 						<TooltipTrigger className="opacity-50 cursor-default">
@@ -203,10 +207,24 @@ export const Tweet = ({ tweet }: { tweet: ArchiveTweetPreview }) => {
 						<TooltipContent>{formatFullDate(tweet.createdAt)}</TooltipContent>
 					</Tooltip>
 				</TooltipProvider>
+				{isArchiveOnly ? (
+					<TooltipProvider>
+						<Tooltip>
+							<TooltipTrigger
+								render={<Badge variant="outline">From X data export</Badge>}
+							/>
+							<TooltipContent>
+								Imported from like.js. A later sync fills in the author and
+								media if X still shows this tweet.
+							</TooltipContent>
+						</Tooltip>
+					</TooltipProvider>
+				) : null}
 			</div>
 
 			<div className="flex flex-col gap-3 pl-8">
-				<p className="text-sm">{tweet.text}</p>
+				<TweetReplyContext replyTo={tweet.replyTo} />
+				<TweetText text={tweet.text} />
 				{(tweet.tags.length > 0 || canEditTags) && (
 					<div className="flex flex-wrap items-center gap-1 pb-1">
 						{tweet.tags.map((tag) => (
@@ -218,19 +236,11 @@ export const Tweet = ({ tweet }: { tweet: ArchiveTweetPreview }) => {
 					</div>
 				)}
 				<TweetMediaPreview media={tweet.media} />
+				<TweetCard card={tweet.card} />
 				{tweet.quotedTweet && (
 					<div className="rounded-2xl border border-border p-3 flex flex-col gap-2">
 						<div className="flex items-center gap-2 text-sm">
-							{tweet.quotedTweet.author.avatarUrl ? (
-								<img
-									src={tweet.quotedTweet.author.avatarUrl}
-									alt=""
-									className="size-5 shrink-0 rounded-full object-cover"
-									loading="lazy"
-								/>
-							) : (
-								<div className="size-5 bg-foreground opacity-30 rounded-full" />
-							)}
+							<TweetAvatar author={tweet.quotedTweet.author} className="size-5" />
 							<span className="font-medium truncate">
 								{tweet.quotedTweet.author.displayName}
 							</span>
@@ -239,10 +249,11 @@ export const Tweet = ({ tweet }: { tweet: ArchiveTweetPreview }) => {
 							</span>
 						</div>
 						<div className="pl-7 flex flex-col gap-2">
-							<p className="text-sm">{tweet.quotedTweet.text}</p>
+							<TweetText text={tweet.quotedTweet.text} />
 							{tweet.quotedTweet.media.length > 0 && (
 								<TweetMediaPreview media={tweet.quotedTweet.media} />
 							)}
+							<TweetCard card={tweet.quotedTweet.card} />
 						</div>
 					</div>
 				)}

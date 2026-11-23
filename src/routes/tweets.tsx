@@ -346,7 +346,7 @@ function TweetsPage() {
 						<AlertDialogDescription>
 							This removes {selectedCount} archived tweet
 							{selectedCount === 1 ? "" : "s"} and any downloaded media files
-							attached to them.
+							attached to them. Future syncs won't add them back.
 						</AlertDialogDescription>
 					</AlertDialogHeader>
 					<AlertDialogFooter>

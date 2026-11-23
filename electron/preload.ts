@@ -25,6 +25,12 @@ const desktopBridge: DesktopBridge = {
 		ipcRenderer.invoke(desktopChannels.copyImageToClipboard, localPath),
 	showItemInFolder: (localPath) =>
 		ipcRenderer.invoke(desktopChannels.showItemInFolder, localPath),
+	startMediaDownload: () =>
+		ipcRenderer.invoke(desktopChannels.startMediaDownload),
+	rebuildArchive: () => ipcRenderer.invoke(desktopChannels.rebuildArchive),
+	exportArchive: () => ipcRenderer.invoke(desktopChannels.exportArchive),
+	importXArchiveLikes: () =>
+		ipcRenderer.invoke(desktopChannels.importXArchiveLikes),
 };
 
 contextBridge.exposeInMainWorld("twitterLikesDesktop", desktopBridge);

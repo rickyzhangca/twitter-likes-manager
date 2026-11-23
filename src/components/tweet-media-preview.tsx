@@ -2,7 +2,6 @@ import MuxVideo from "@mux/mux-video-react";
 import Zoom from "react-medium-image-zoom";
 import { toast } from "sonner";
 import type { ArchiveMedia } from "@/types/desktop";
-import { createDesktopMediaUrl } from "@/types/desktop";
 import "react-medium-image-zoom/dist/styles.css";
 import {
 	ContextMenu,
@@ -12,13 +11,14 @@ import {
 	ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
+import { resolveLocalOrRemote } from "@/lib/media-source";
 
 function resolveMediaSource(media: ArchiveMedia) {
-	if (media.localPath && window.twitterLikesDesktop) {
-		return createDesktopMediaUrl(media.localPath);
-	}
+	return resolveLocalOrRemote(media.localPath, media.remoteUrl) ?? media.remoteUrl;
+}
 
-	return media.remoteUrl;
+function resolvePosterSource(media: ArchiveMedia) {
+	return resolveLocalOrRemote(media.posterLocalPath, media.posterUrl) ?? undefined;
 }
 
 async function handleCopyImage(media: ArchiveMedia) {
@@ -64,6 +64,8 @@ export function TweetMediaPreview({ media }: { media: ArchiveMedia[] }) {
 						>
 							<MuxVideo
 								src={source}
+								poster={resolvePosterSource(item)}
+								preload="metadata"
 								controls
 								playsInline
 								className={cn(
@@ -86,6 +88,7 @@ export function TweetMediaPreview({ media }: { media: ArchiveMedia[] }) {
 						>
 							<MuxVideo
 								src={source}
+								poster={resolvePosterSource(item)}
 								autoPlay
 								muted
 								loop

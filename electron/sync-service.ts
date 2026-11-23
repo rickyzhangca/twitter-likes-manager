@@ -1,30 +1,54 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import type { SyncRun, SyncStartOptions, SyncState } from "../src/types/desktop";
+import type {
+	ArchiveRebuildResult,
+	SyncMode,
+	SyncRun,
+	SyncStartOptions,
+	SyncState,
+} from "../src/types/desktop";
 import type { ArchiveStore } from "./archive-store";
 import { MediaDownloader } from "./media-downloader";
 import { PlaywrightSync } from "./playwright-sync";
 
+type NormalizedSyncOptions = {
+	maxTweets: number;
+	mode: SyncMode;
+};
+
+type ImportSummary = {
+	scannedCount: number;
+	importedCount: number;
+	skippedCount: number;
+	mediaCount: number;
+	likesResponseCount: number;
+};
+
 export class SyncService {
+	readonly captureDirectory: string;
 	private readonly archiveStore: ArchiveStore;
 	private readonly playwrightSync: PlaywrightSync;
 	private readonly mediaDownloader: MediaDownloader;
 	private activeRunId: string | null = null;
+	private isRebuilding = false;
 
 	constructor(archiveStore: ArchiveStore) {
 		this.archiveStore = archiveStore;
+		this.captureDirectory = path.join(
+			this.archiveStore.dataDirectory,
+			"sync-captures",
+		);
 		this.playwrightSync = new PlaywrightSync({
 			profileDirectory: path.join(
 				this.archiveStore.dataDirectory,
 				"playwright-profile",
 			),
-			captureDirectory: path.join(
-				this.archiveStore.dataDirectory,
-				"sync-captures",
-			),
+			captureDirectory: this.captureDirectory,
 		});
 		this.mediaDownloader = new MediaDownloader(this.archiveStore.mediaDirectory);
+		// Runs left "running" by a crash or quit can't still be running now.
+		this.archiveStore.markInterruptedRuns();
 	}
 
 	getSyncState(): SyncState {
@@ -41,7 +65,7 @@ export class SyncService {
 			: this.archiveStore.getLatestResumableRun();
 
 		return {
-			canStart: !activeRun,
+			canStart: !activeRun && !this.isRebuilding,
 			activeRun,
 			resumableRun,
 			recentRuns: this.archiveStore.listSyncRuns(),
@@ -51,28 +75,70 @@ export class SyncService {
 	startSync(options?: SyncStartOptions): SyncState {
 		const currentState = this.getSyncState();
 
-		if (currentState.activeRun) {
+		if (!currentState.canStart) {
 			return currentState;
 		}
 
 		const normalizedOptions = normalizeSyncStartOptions(options);
+		const limitLabel =
+			normalizedOptions.maxTweets === Infinity
+				? "all liked tweets"
+				: `up to ${normalizedOptions.maxTweets} liked tweets`;
 
-		const startedAt = new Date().toISOString();
-		const run = this.archiveStore.createSyncRun({
-			...createSyncRunRecord({
+		const run = this.archiveStore.createSyncRun(
+			createSyncRunRecord({
 				id: randomUUID(),
-				startedAt,
+				startedAt: new Date().toISOString(),
 				phase: "launching-profile",
-				message: normalizedOptions.maxTweets === Infinity
-					? "Preparing the Playwright capture session for all liked tweets."
-					: `Preparing the Playwright capture session for up to ${normalizedOptions.maxTweets} liked tweets.`,
+				message:
+					normalizedOptions.mode === "incremental"
+						? `Preparing an incremental sync (new likes only, ${limitLabel}).`
+						: `Preparing a full sync for ${limitLabel}.`,
 			}),
-		});
+		);
 		this.archiveStore.createSyncCheckpoint(run.id, normalizedOptions.maxTweets);
 
 		this.activeRunId = run.id;
-		console.log(`[sync] started run ${run.id}`);
+		console.log(`[sync] started ${normalizedOptions.mode} run ${run.id}`);
 		void this.runSync(run.id, normalizedOptions);
+
+		return this.getSyncState();
+	}
+
+	/** Downloads every missing media file, avatar, poster and card image without capturing. */
+	startMediaDownload(): SyncState {
+		const currentState = this.getSyncState();
+
+		if (!currentState.canStart) {
+			return currentState;
+		}
+
+		const pending = this.archiveStore.listMediaPendingDownload();
+
+		if (pending.length === 0) {
+			return currentState;
+		}
+
+		const now = new Date().toISOString();
+		const run = this.archiveStore.createSyncRun(
+			createSyncRunRecord({
+				id: randomUUID(),
+				startedAt: now,
+				phase: "downloading-media",
+				message: `Downloading ${pending.length} missing file${pending.length === 1 ? "" : "s"}.`,
+			}),
+		);
+		this.archiveStore.createSyncCheckpoint(run.id, Infinity);
+		this.archiveStore.updateSyncCheckpoint(run.id, {
+			captureCompletedAt: now,
+			importCompletedAt: now,
+			resumableFromPhase: "downloading-media",
+		});
+		this.archiveStore.createOrRefreshMediaDownloadJobs(run.id, pending);
+
+		this.activeRunId = run.id;
+		console.log(`[sync] started media-only run ${run.id}`);
+		void this.runSync(run.id, { maxTweets: Infinity, mode: "full" });
 
 		return this.getSyncState();
 	}
@@ -80,7 +146,7 @@ export class SyncService {
 	resumeSync(): SyncState {
 		const currentState = this.getSyncState();
 
-		if (currentState.activeRun || !currentState.resumableRun) {
+		if (!currentState.canStart || !currentState.resumableRun) {
 			return currentState;
 		}
 
@@ -90,6 +156,13 @@ export class SyncService {
 
 		if (!checkpoint?.resumableFromPhase) {
 			return currentState;
+		}
+
+		if (checkpoint.captureArtifactPath && !checkpoint.captureCompletedAt) {
+			// The capture was cut off (crash or quit); import what was saved.
+			this.archiveStore.updateSyncCheckpoint(currentState.resumableRun.id, {
+				captureCompletedAt: new Date().toISOString(),
+			});
 		}
 
 		this.activeRunId = currentState.resumableRun.id;
@@ -106,6 +179,7 @@ export class SyncService {
 		console.log(`[sync] resuming run ${currentState.resumableRun.id}`);
 		void this.runSync(currentState.resumableRun.id, {
 			maxTweets: checkpoint.maxTweets,
+			mode: "full",
 		});
 
 		return this.getSyncState();
@@ -114,7 +188,7 @@ export class SyncService {
 	retryFailedMediaForRun(runId: string): SyncState {
 		const currentState = this.getSyncState();
 
-		if (currentState.activeRun) {
+		if (!currentState.canStart) {
 			return currentState;
 		}
 
@@ -138,15 +212,34 @@ export class SyncService {
 
 		this.activeRunId = runId;
 		console.log(`[sync] retrying failed media for run ${runId}`);
-		void this.runSync(runId, { maxTweets: checkpoint.maxTweets });
+		void this.runSync(runId, { maxTweets: checkpoint.maxTweets, mode: "full" });
 
 		return this.getSyncState();
 	}
 
-	private async runSync(
-		runId: string,
-		options: Required<SyncStartOptions>,
-	) {
+	/** Re-imports all saved captures and re-parses stored raw JSON. */
+	rebuildArchive(): ArchiveRebuildResult {
+		if (this.activeRunId || this.isRebuilding) {
+			throw new Error("Wait for the current sync to finish before rebuilding.");
+		}
+
+		this.isRebuilding = true;
+
+		try {
+			const startedAt = Date.now();
+			const result = this.archiveStore.rebuildFromCaptures(
+				this.captureDirectory,
+			);
+			console.log(
+				`[archive] rebuilt from ${result.captureCount} captures in ${Date.now() - startedAt}ms (${result.importedCount} imported, ${result.reparsedCount} re-parsed)`,
+			);
+			return result;
+		} finally {
+			this.isRebuilding = false;
+		}
+	}
+
+	private async runSync(runId: string, options: NormalizedSyncOptions) {
 		try {
 			let checkpoint = this.archiveStore.getSyncCheckpoint(runId);
 
@@ -160,34 +253,39 @@ export class SyncService {
 			if (!checkpoint) {
 				throw new Error(`Sync checkpoint for run ${runId} could not be created`);
 			}
-			let currentRun = this.archiveStore.getSyncRun(runId);
 
-			if (!currentRun) {
-				throw new Error(`Sync run ${runId} does not exist`);
-			}
+			let importResult: ImportSummary | null = null;
+			let captureNote: string | null = null;
 
-			let importResult:
-				| {
-						scannedCount: number;
-						importedCount: number;
-						mediaCount: number;
-						likesResponseCount: number;
-				  }
-				| null = null;
-
-			if (!checkpoint.captureCompletedAt || !checkpoint.captureArtifactPath) {
-				const captureResult = await this.playwrightSync.run(options, (progress) => {
-					console.log(
-						`[sync] ${runId} ${progress.phase}: ${progress.message} (${progress.scannedCount} scanned, ${progress.importedCount} imported)`,
-					);
-					this.archiveStore.updateSyncRun(runId, {
-						status: "running",
-						phase: progress.phase,
-						scannedCount: progress.scannedCount,
-						importedCount: progress.importedCount,
-						message: progress.message,
-					});
-				});
+			if (!checkpoint.captureCompletedAt) {
+				const captureResult = await this.playwrightSync.run(
+					{
+						maxTweets: options.maxTweets,
+						mode: options.mode,
+						knownLikeIds:
+							options.mode === "incremental"
+								? this.archiveStore.listKnownLikeIds()
+								: new Set(),
+						onArtifactCreated: (artifactPath) => {
+							this.archiveStore.updateSyncCheckpoint(runId, {
+								captureArtifactPath: artifactPath,
+								resumableFromPhase: "normalizing-results",
+							});
+						},
+					},
+					(progress) => {
+						console.log(
+							`[sync] ${runId} ${progress.phase}: ${progress.message} (${progress.scannedCount} scanned, ${progress.importedCount} imported)`,
+						);
+						this.archiveStore.updateSyncRun(runId, {
+							status: "running",
+							phase: progress.phase,
+							scannedCount: progress.scannedCount,
+							importedCount: progress.importedCount,
+							message: progress.message,
+						});
+					},
+				);
 
 				if (!captureResult.artifactPath) {
 					this.archiveStore.updateSyncCheckpoint(runId, {
@@ -205,6 +303,9 @@ export class SyncService {
 					return;
 				}
 
+				captureNote = captureResult.interruptedError
+					? `Capture was interrupted (${captureResult.interruptedError}); imported the likes saved before that.`
+					: null;
 				this.archiveStore.updateSyncCheckpoint(runId, {
 					captureArtifactPath: captureResult.artifactPath,
 					captureCompletedAt: new Date().toISOString(),
@@ -214,11 +315,15 @@ export class SyncService {
 
 			const nextCheckpoint = this.archiveStore.getSyncCheckpoint(runId);
 
-			if (!nextCheckpoint?.captureArtifactPath) {
-				throw new Error(`Sync run ${runId} is missing a capture artifact`);
+			if (!nextCheckpoint) {
+				throw new Error(`Sync checkpoint for run ${runId} disappeared`);
 			}
 
 			if (!nextCheckpoint.importCompletedAt) {
+				if (!nextCheckpoint.captureArtifactPath) {
+					throw new Error(`Sync run ${runId} is missing a capture artifact`);
+				}
+
 				const message =
 					"Normalizing captured Likes responses into the local archive.";
 
@@ -244,25 +349,14 @@ export class SyncService {
 				});
 				this.archiveStore.updateSyncRun(runId, {
 					status: "running",
-					phase:
-						pendingMedia.length > 0 ? "downloading-media" : "completed",
+					phase: pendingMedia.length > 0 ? "downloading-media" : "completed",
 					scannedCount: importResult.scannedCount,
 					importedCount: importResult.importedCount,
 					message:
 						pendingMedia.length > 0
-							? `Downloading ${pendingMedia.length} media file${pendingMedia.length === 1 ? "" : "s"} for offline archive viewing.`
-							: formatCompletionMessage(
-									importResult,
-									{ downloadedCount: 0, failedCount: 0 },
-									options.maxTweets,
-								),
-					});
-			}
-
-			currentRun = this.archiveStore.getSyncRun(runId);
-
-			if (!currentRun) {
-				throw new Error(`Sync run ${runId} disappeared during execution`);
+							? `Downloading ${pendingMedia.length} file${pendingMedia.length === 1 ? "" : "s"} for offline archive viewing.`
+							: "Import finished.",
+				});
 			}
 
 			const pendingJobs = this.archiveStore.listMediaDownloadJobs(runId, [
@@ -272,13 +366,23 @@ export class SyncService {
 			]);
 
 			if (pendingJobs.length > 0) {
-				const message = `Downloading ${pendingJobs.length} media file${pendingJobs.length === 1 ? "" : "s"} for offline archive viewing.`;
+				const total = pendingJobs.length;
+				let finished = 0;
+				const reportProgress = () => {
+					finished += 1;
 
-				console.log(`[sync] ${runId} downloading-media: ${message}`);
+					if (finished % 25 === 0 || finished === total) {
+						this.archiveStore.updateSyncRun(runId, {
+							message: `Downloading files for offline viewing: ${finished}/${total}.`,
+						});
+					}
+				};
+
+				console.log(`[sync] ${runId} downloading-media: ${total} files`);
 				this.archiveStore.updateSyncRun(runId, {
 					status: "running",
 					phase: "downloading-media",
-					message,
+					message: `Downloading ${total} file${total === 1 ? "" : "s"} for offline archive viewing.`,
 				});
 
 				await this.mediaDownloader.downloadAll(
@@ -298,15 +402,25 @@ export class SyncService {
 								errorMessage,
 							);
 						},
+						onUnavailable: (item, errorMessage) => {
+							this.archiveStore.markMediaDownloadUnavailable(
+								runId,
+								item.id,
+								item.remoteUrl,
+								errorMessage,
+							);
+						},
 						onDownloadSuccess: (item, download) => {
 							if (download.localPath) {
 								this.archiveStore.markMediaDownloaded(
 									runId,
 									item.id,
 									download.localPath,
+									item.remoteUrl,
 								);
 							}
 						},
+						onItemFinished: reportProgress,
 					},
 				);
 			}
@@ -320,22 +434,21 @@ export class SyncService {
 				downloadCompletedAt: hasRetryableMedia ? null : new Date().toISOString(),
 			});
 
-			currentRun = this.archiveStore.getSyncRun(runId);
+			const currentRun = this.archiveStore.getSyncRun(runId);
 
 			if (!currentRun) {
 				throw new Error(`Sync run ${runId} disappeared before completion`);
 			}
 
-			const completionMessage = importResult
-				? formatCompletionMessage(
-						importResult,
-						{
-							downloadedCount: downloadProgress?.completedCount ?? 0,
-							failedCount: downloadProgress?.failedCount ?? 0,
-						},
-						options.maxTweets,
-					)
-				: formatResumedCompletionMessage(currentRun, options.maxTweets);
+			const completionMessage = [
+				importResult
+					? formatImportMessage(importResult, options)
+					: `Archive has ${currentRun.importedCount} imported rows from this run.`,
+				formatDownloadMessage(downloadProgress),
+				captureNote,
+			]
+				.filter(Boolean)
+				.join(" ");
 
 			this.archiveStore.updateSyncRun(runId, {
 				status: "completed",
@@ -393,37 +506,32 @@ function createSyncRunRecord({
 	};
 }
 
-function formatCompletionMessage(
-	importResult: {
-		importedCount: number;
-		likesResponseCount: number;
-		mediaCount: number;
-	},
-	mediaDownloadSummary: {
-		downloadedCount: number;
-		failedCount: number;
-	},
-	maxTweets: number,
+function formatImportMessage(
+	importResult: ImportSummary,
+	options: NormalizedSyncOptions,
 ) {
-	const limitLabel = maxTweets === Infinity ? "unlimited" : String(maxTweets);
-	const baseMessage = `Imported ${importResult.importedCount} liked tweets (limit ${limitLabel}) from ${importResult.likesResponseCount} captured Likes response${importResult.likesResponseCount === 1 ? "" : "s"}.`;
+	const limitLabel =
+		options.maxTweets === Infinity ? "no limit" : `limit ${options.maxTweets}`;
+	const skipped =
+		importResult.skippedCount > 0
+			? ` Skipped ${importResult.skippedCount} you had removed from the archive.`
+			: "";
 
-	if (importResult.mediaCount === 0) {
-		return `${baseMessage} No media attachments were found in this batch.`;
+	return `Imported ${importResult.scannedCount} liked tweet${importResult.scannedCount === 1 ? "" : "s"} (${options.mode}, ${limitLabel}) from ${importResult.likesResponseCount} Likes response${importResult.likesResponseCount === 1 ? "" : "s"}.${skipped}`;
+}
+
+function formatDownloadMessage(
+	progress: ReturnType<ArchiveStore["summarizeMediaDownloadJobs"]>,
+) {
+	if (!progress) {
+		return "No new files to download.";
 	}
 
-	if (
-		mediaDownloadSummary.downloadedCount === 0 &&
-		mediaDownloadSummary.failedCount === 0
-	) {
-		return `${baseMessage} Imported ${importResult.mediaCount} media attachment${importResult.mediaCount === 1 ? "" : "s"}.`;
+	if (progress.failedCount === 0) {
+		return `Downloaded ${progress.completedCount} file${progress.completedCount === 1 ? "" : "s"} for offline viewing.`;
 	}
 
-	if (mediaDownloadSummary.failedCount === 0) {
-		return `${baseMessage} Downloaded ${mediaDownloadSummary.downloadedCount} media file${mediaDownloadSummary.downloadedCount === 1 ? "" : "s"} for offline viewing.`;
-	}
-
-	return `${baseMessage} Downloaded ${mediaDownloadSummary.downloadedCount} media file${mediaDownloadSummary.downloadedCount === 1 ? "" : "s"}; ${mediaDownloadSummary.failedCount} still need retry.`;
+	return `Downloaded ${progress.completedCount} file${progress.completedCount === 1 ? "" : "s"}; ${progress.failedCount} still need retry.`;
 }
 
 function formatResumeMessage(phase: SyncRun["phase"], run: SyncRun) {
@@ -440,26 +548,14 @@ function formatResumeMessage(phase: SyncRun["phase"], run: SyncRun) {
 	return "Resuming the saved sync checkpoint.";
 }
 
-function formatResumedCompletionMessage(run: SyncRun, maxTweets: number) {
-	const limitLabel = maxTweets === Infinity ? "unlimited" : String(maxTweets);
-	const baseMessage = `Imported ${run.importedCount} liked tweets (limit ${limitLabel}).`;
-
-	if (!run.downloadProgress) {
-		return baseMessage;
-	}
-
-	if (run.downloadProgress.failedCount === 0) {
-		return `${baseMessage} Downloaded ${run.downloadProgress.completedCount} media file${run.downloadProgress.completedCount === 1 ? "" : "s"} for offline viewing.`;
-	}
-
-	return `${baseMessage} Downloaded ${run.downloadProgress.completedCount} media file${run.downloadProgress.completedCount === 1 ? "" : "s"}; ${run.downloadProgress.failedCount} still need retry.`;
-}
-
-function normalizeSyncStartOptions(options?: SyncStartOptions) {
+function normalizeSyncStartOptions(
+	options?: SyncStartOptions,
+): NormalizedSyncOptions {
+	const mode: SyncMode = options?.mode === "full" ? "full" : "incremental";
 	const requestedLimit = options?.maxTweets;
 
 	if (requestedLimit === Infinity) {
-		return { maxTweets: Infinity };
+		return { maxTweets: Infinity, mode };
 	}
 
 	const maxTweets =
@@ -467,5 +563,5 @@ function normalizeSyncStartOptions(options?: SyncStartOptions) {
 			? Math.max(1, Math.trunc(requestedLimit))
 			: 200;
 
-	return { maxTweets };
+	return { maxTweets, mode };
 }

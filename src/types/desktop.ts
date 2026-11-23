@@ -12,6 +12,10 @@ export const desktopChannels = {
   openDataDirectory: "desktop:open-data-directory",
   copyImageToClipboard: "desktop:copy-image-to-clipboard",
   showItemInFolder: "desktop:show-item-in-folder",
+  startMediaDownload: "desktop:start-media-download",
+  rebuildArchive: "desktop:rebuild-archive",
+  exportArchive: "desktop:export-archive",
+  importXArchiveLikes: "desktop:import-x-archive-likes",
 } as const
 
 export const desktopMediaScheme = "tlm-media"
@@ -35,7 +39,28 @@ export type ArchiveMedia = {
   kind: "photo" | "video" | "gif"
   remoteUrl: string
   localPath: string | null
+  posterUrl: string | null
+  posterLocalPath: string | null
 }
+
+export type ArchiveLinkCard = {
+  kind: "link"
+  url: string | null
+  title: string | null
+  description: string | null
+  domain: string | null
+  imageUrl: string | null
+  imageLocalPath: string | null
+}
+
+export type ArchivePollCard = {
+  kind: "poll"
+  choices: Array<{ label: string; count: number }>
+  endsAt: string | null
+  isFinal: boolean
+}
+
+export type ArchiveTweetCard = ArchiveLinkCard | ArchivePollCard
 
 export type ArchiveTag = {
   name: string
@@ -48,7 +73,7 @@ export type ArchiveTweetPreview = {
   text: string
   importedAt: string
   createdAt: string
-  state: "available" | "planned" | "deleted" | "protected"
+  state: "available" | "planned" | "deleted" | "protected" | "archive-only"
   metrics: {
     likes: number
     replies: number
@@ -59,7 +84,13 @@ export type ArchiveTweetPreview = {
     username: string
     displayName: string
     avatarUrl: string | null
+    avatarLocalPath: string | null
   }
+  replyTo: {
+    statusId: string
+    username: string | null
+  } | null
+  card: ArchiveTweetCard | null
   tags: string[]
   media: ArchiveMedia[]
   quotedTweet: ArchiveTweetPreview | null
@@ -74,6 +105,7 @@ export type ArchiveSnapshot = {
     authorCount: number
     mediaCount: number
     latestImportedAt: string | null
+    pendingMediaCount: number
   }
   tags: ArchiveTag[]
   tweets: ArchiveTweetPreview[]
@@ -126,8 +158,28 @@ export type SyncRun = {
   downloadProgress: SyncDownloadProgress | null
 }
 
+export type SyncMode = "incremental" | "full"
+
 export type SyncStartOptions = {
   maxTweets: number
+  mode?: SyncMode
+}
+
+export type ArchiveRebuildResult = {
+  captureCount: number
+  importedCount: number
+  reparsedCount: number
+}
+
+export type ArchiveExportResult = {
+  directory: string
+  tweetCount: number
+}
+
+export type XArchiveImportResult = {
+  totalCount: number
+  addedCount: number
+  skippedCount: number
 }
 
 export type SyncState = {
@@ -168,4 +220,8 @@ export type DesktopBridge = {
   openDataDirectory: () => Promise<void>
   copyImageToClipboard: (localPath: string) => Promise<void>
   showItemInFolder: (localPath: string) => Promise<void>
+  startMediaDownload: () => Promise<SyncState>
+  rebuildArchive: () => Promise<ArchiveRebuildResult>
+  exportArchive: () => Promise<ArchiveExportResult | null>
+  importXArchiveLikes: () => Promise<XArchiveImportResult | null>
 }

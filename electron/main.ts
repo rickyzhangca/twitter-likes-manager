@@ -1,7 +1,16 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, ipcMain, nativeImage, protocol, shell } from "electron";
+import {
+	app,
+	BrowserWindow,
+	clipboard,
+	dialog,
+	ipcMain,
+	nativeImage,
+	protocol,
+	shell,
+} from "electron";
 import {
 	type ArchiveQueryOptions,
 	type DesktopAppState,
@@ -10,6 +19,7 @@ import {
 	type SyncStartOptions,
 } from "../src/types/desktop";
 import { ArchiveStore } from "./archive-store";
+import { createFileResponse } from "./file-response";
 import { SyncService } from "./sync-service";
 
 const applicationName = "Twitter Likes Manager";
@@ -160,6 +170,67 @@ function registerIpcHandlers() {
 	ipcMain.handle(desktopChannels.showItemInFolder, (_event, localPath: string) => {
 		shell.showItemInFolder(localPath);
 	});
+	ipcMain.handle(desktopChannels.startMediaDownload, () => {
+		if (!syncService) {
+			throw new Error("Sync service is not initialized");
+		}
+
+		return syncService.startMediaDownload();
+	});
+	ipcMain.handle(desktopChannels.rebuildArchive, () => {
+		if (!syncService) {
+			throw new Error("Sync service is not initialized");
+		}
+
+		return syncService.rebuildArchive();
+	});
+	ipcMain.handle(desktopChannels.exportArchive, async (event) => {
+		if (!archiveStore) {
+			throw new Error("Archive store is not initialized");
+		}
+
+		const window = BrowserWindow.fromWebContents(event.sender);
+		const dialogOptions: Electron.OpenDialogOptions = {
+			title: "Choose where to save the export",
+			buttonLabel: "Export here",
+			properties: ["openDirectory", "createDirectory"],
+		};
+		const selection = window
+			? await dialog.showOpenDialog(window, dialogOptions)
+			: await dialog.showOpenDialog(dialogOptions);
+
+		if (selection.canceled || selection.filePaths.length === 0) {
+			return null;
+		}
+
+		const result = archiveStore.exportTo(selection.filePaths[0]);
+		shell.showItemInFolder(result.directory);
+		return result;
+	});
+	ipcMain.handle(desktopChannels.importXArchiveLikes, async (event) => {
+		if (!archiveStore) {
+			throw new Error("Archive store is not initialized");
+		}
+
+		const window = BrowserWindow.fromWebContents(event.sender);
+		const dialogOptions: Electron.OpenDialogOptions = {
+			title: "Select like.js from your X data archive",
+			buttonLabel: "Import",
+			properties: ["openFile"],
+			filters: [{ name: "X archive likes", extensions: ["js"] }],
+		};
+		const selection = window
+			? await dialog.showOpenDialog(window, dialogOptions)
+			: await dialog.showOpenDialog(dialogOptions);
+
+		if (selection.canceled || selection.filePaths.length === 0) {
+			return null;
+		}
+
+		return archiveStore.importXArchiveLikes(
+			await readFile(selection.filePaths[0], "utf8"),
+		);
+	});
 }
 
 function registerMediaProtocol() {
@@ -194,14 +265,7 @@ function registerMediaProtocol() {
 		}
 
 		try {
-			const fileContent = await readFile(resolvedPath);
-
-			return new Response(fileContent, {
-				headers: {
-					"content-type": resolveMediaContentType(resolvedPath),
-					"cache-control": "public, max-age=31536000, immutable",
-				},
-			});
+			return await createFileResponse(resolvedPath, request.headers.get("range"));
 		} catch (error) {
 			console.warn(
 				`[desktop-media] failed to read ${resolvedPath}: ${error instanceof Error ? error.message : String(error)}`,
@@ -209,24 +273,6 @@ function registerMediaProtocol() {
 			return new Response("Media not found", { status: 404 });
 		}
 	});
-}
-
-function resolveMediaContentType(filePath: string) {
-	switch (path.extname(filePath).toLowerCase()) {
-		case ".jpg":
-		case ".jpeg":
-			return "image/jpeg";
-		case ".png":
-			return "image/png";
-		case ".gif":
-			return "image/gif";
-		case ".webp":
-			return "image/webp";
-		case ".mp4":
-			return "video/mp4";
-		default:
-			return "application/octet-stream";
-	}
 }
 
 async function createMainWindow() {
@@ -242,6 +288,15 @@ async function createMainWindow() {
 			contextIsolation: true,
 			nodeIntegration: false,
 		},
+	});
+
+	// Links in tweets open in the default browser, never in an app window.
+	window.webContents.setWindowOpenHandler(({ url }) => {
+		if (/^https?:\/\//i.test(url)) {
+			void shell.openExternal(url);
+		}
+
+		return { action: "deny" };
 	});
 
 	if (process.env.VITE_DEV_SERVER_URL) {
@@ -265,6 +320,19 @@ process.on("message", (message) => {
 app.whenReady().then(async () => {
 	archiveStore = new ArchiveStore({ dataDirectory: app.getPath("userData") });
 	syncService = new SyncService(archiveStore);
+
+	if (archiveStore.needsCaptureRebuild) {
+		// One-time upgrade: recover like order, raw JSON, expanded links, cards
+		// and likes older imports dropped, from the saved captures.
+		try {
+			syncService.rebuildArchive();
+		} catch (error) {
+			console.error(
+				`[archive] one-time rebuild failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
 	registerMediaProtocol();
 	registerIpcHandlers();
 	await createMainWindow();
