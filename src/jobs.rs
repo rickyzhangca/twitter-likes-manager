@@ -142,23 +142,36 @@ impl Jobs {
                 auth_token,
             } => self.sync(&store, incremental, max_likes, auth_token).await,
             Job::BackupAccount { auth_token } => {
-                let outcome = crate::backup::backup_account(
+                // Logged with the syncs so the outcome shows under "Recent runs".
+                let log_id = store.begin_sync_log()?;
+                let result = crate::backup::backup_account(
                     &self.data_dir,
                     store.account()?,
                     auth_token,
                     self.cancel.clone(),
-                    |message| self.update(|s| s.message = message),
+                    |message| {
+                        eprintln!("[backup] {message}");
+                        self.update(|s| s.message = message)
+                    },
                 )
-                .await?;
-                let _ = std::process::Command::new("open").arg(&outcome.dir).spawn();
-                Ok(format!(
-                    "Backed up {} posts, {} following and {} media files ({} failed) to {}",
-                    outcome.posts,
-                    outcome.following,
-                    outcome.media_saved,
-                    outcome.media_failed,
-                    outcome.dir.display()
-                ))
+                .await
+                .map(|outcome| {
+                    let _ = std::process::Command::new("open").arg(&outcome.dir).spawn();
+                    format!(
+                        "Account backup: {} posts, {} following and {} media files ({} failed) in {}",
+                        outcome.posts,
+                        outcome.following,
+                        outcome.media_saved,
+                        outcome.media_failed,
+                        outcome.dir.display()
+                    )
+                });
+                let (status, message) = match &result {
+                    Ok(message) => ("completed", message.clone()),
+                    Err(error) => ("failed", format!("Account backup failed: {error:#}")),
+                };
+                store.finish_sync_log(log_id, status, &message, 0, 0)?;
+                result.map_err(|error| anyhow::anyhow!("Account backup failed: {error:#}"))
             }
             Job::DownloadMissing => {
                 let (saved, failed, gone) = self.download_missing(&store).await?;

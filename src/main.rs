@@ -71,6 +71,14 @@ fn cli(args: &[String]) -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("."));
             println!("exported to {}", store.export_to(&parent)?.display());
         }
+        Some("backup") => {
+            let jobs = jobs::Jobs::new(data_dir.clone());
+            jobs.start(jobs::Job::BackupAccount { auth_token: None });
+            while jobs.is_running() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            println!("{:?}", jobs.take_finished());
+        }
         Some("download") => {
             let jobs = jobs::Jobs::new(data_dir.clone());
             jobs.start(jobs::Job::DownloadMissing);

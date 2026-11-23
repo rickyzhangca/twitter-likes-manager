@@ -428,6 +428,7 @@ pub fn posts_markdown(profile: Option<&ProfileInfo>, posts: &[Post]) -> String {
 struct Captured {
     bodies: Vec<(Section, String)>,
     counts: HashMap<Section, usize>,
+    raw: Option<std::fs::File>,
 }
 
 pub struct BackupOutcome {
@@ -445,9 +446,19 @@ pub async fn backup_account(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(String),
 ) -> Result<BackupOutcome> {
+    // The folder exists from the start and raw responses are appended as they
+    // arrive, so a failed or interrupted backup still leaves what it got.
+    let stamp = parse::now_iso().replace(':', "-");
+    let dir = data_dir.join("account-backup").join(&stamp);
+    std::fs::create_dir_all(dir.join("media"))?;
+    let raw = std::fs::File::create(dir.join("raw-responses.jsonl"))?;
+
     progress("Opening Chrome with the archive's X profile…".into());
     let session = Session::launch(&data_dir.join("playwright-profile")).await?;
-    let captured = Arc::new(Mutex::new(Captured::default()));
+    let captured = Arc::new(Mutex::new(Captured {
+        raw: Some(raw),
+        ..Captured::default()
+    }));
     let result = run(
         &session,
         expected_account,
@@ -463,23 +474,7 @@ pub async fn backup_account(
     let account = result?;
 
     progress("Writing the backup…".into());
-    let stamp = parse::now_iso().replace(':', "-");
-    let dir = data_dir.join("account-backup").join(&stamp);
-    std::fs::create_dir_all(dir.join("media"))?;
-
     let captured = std::mem::take(&mut *captured.lock().unwrap());
-    {
-        let mut raw = std::fs::File::create(dir.join("raw-responses.jsonl"))?;
-        for (_, body) in &captured.bodies {
-            let line = serde_json::to_string(&CapturedResponse {
-                url: String::new(),
-                status: 200,
-                body: body.clone(),
-                captured_at: None,
-            })?;
-            writeln!(raw, "{line}")?;
-        }
-    }
     let bodies = |section: Section| -> Vec<&str> {
         captured
             .bodies
@@ -679,18 +674,18 @@ async fn scroll(
 async fn listen(page: Page, captured: Arc<Mutex<Captured>>) -> Result<()> {
     let mut responses = page.event_listener::<EventResponseReceived>().await?;
     let mut finished = page.event_listener::<EventLoadingFinished>().await?;
-    let mut pending: HashMap<RequestId, Section> = HashMap::new();
+    let mut pending: HashMap<RequestId, (Section, String)> = HashMap::new();
     loop {
         tokio::select! {
             Some(event) = responses.next() => {
                 if let Some(section) = section_of(&event.response.url)
                     && event.response.mime_type.contains("json")
                 {
-                    pending.insert(event.request_id.clone(), section);
+                    pending.insert(event.request_id.clone(), (section, event.response.url.clone()));
                 }
             }
             Some(event) = finished.next() => {
-                let Some(section) = pending.remove(&event.request_id) else { continue };
+                let Some((section, url)) = pending.remove(&event.request_id) else { continue };
                 let Ok(body) = page.execute(GetResponseBodyParams::new(event.request_id.clone())).await else {
                     continue;
                 };
@@ -698,6 +693,16 @@ async fn listen(page: Page, captured: Arc<Mutex<Captured>>) -> Result<()> {
                     continue;
                 }
                 let mut state = captured.lock().unwrap();
+                if let Some(raw) = state.raw.as_mut() {
+                    let line = serde_json::to_string(&CapturedResponse {
+                        url,
+                        status: 200,
+                        body: body.result.body.clone(),
+                        captured_at: Some(parse::now_iso()),
+                    })?;
+                    writeln!(raw, "{line}")?;
+                    raw.flush()?;
+                }
                 state.bodies.push((section, body.result.body.clone()));
                 *state.counts.entry(section).or_default() += 1;
             }
