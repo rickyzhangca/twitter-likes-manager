@@ -1,4 +1,5 @@
 mod image_cache;
+mod masonry;
 mod tweet;
 mod video;
 
@@ -24,11 +25,11 @@ use gpui_kit::*;
 use crate::jobs::{Job, JobStatus, Jobs};
 use crate::profiles::{Profile, Profiles};
 use crate::store::SortKey;
-use crate::store::{Stats, Store, SyncLogEntry, TagCount, TweetQuery, TweetView};
+use crate::store::{MediaView, Stats, Store, SyncLogEntry, TagCount, TweetQuery, TweetView};
 use image_cache::LruImageCache;
 use std::collections::HashSet;
-use tweet::{NowPlaying, RowActions, format_count, short_date};
-use video::VideoPlayer;
+use tweet::{MediaAction, NowPlaying, RowActions, format_count, short_date};
+use video::{INLINE_SIDE, LIGHTBOX_SIDE, VideoPlayer};
 
 actions!(app, [Quit]);
 
@@ -99,6 +100,15 @@ pub struct AppView {
     /// Autoplayed videos play their sound.
     sound: bool,
     frame_count: u64,
+    /// Masonry grid instead of the list.
+    grid: bool,
+    covers: Option<Rc<HashMap<String, crate::store::CoverMedia>>>,
+    grid_layout: Option<masonry::Layout>,
+    grid_scroll: ScrollHandle,
+    /// Video tile under the mouse in the grid; it plays while hovered.
+    hovered_video: Option<(PathBuf, Option<f32>)>,
+    lightbox: Option<MediaView>,
+    lightbox_player: Option<VideoPlayer>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -196,9 +206,25 @@ impl AppView {
             autoscroll: false,
             sound: true,
             frame_count: 0,
+            // `TLM_VIEW=grid` starts in the grid (for screenshots).
+            grid: std::env::var("TLM_VIEW").as_deref() == Ok("grid"),
+            covers: None,
+            grid_layout: None,
+            grid_scroll: ScrollHandle::new(),
+            hovered_video: None,
+            lightbox: None,
+            lightbox_player: None,
             _subscriptions: vec![subscription],
         };
         view.reload_all(cx);
+        // `TLM_LIGHTBOX=1` opens the first result's first media (for screenshots).
+        if std::env::var_os("TLM_LIGHTBOX").is_some()
+            && let Some(media) = view
+                .tweet_at(0)
+                .and_then(|tweet| tweet.media.first().cloned())
+        {
+            view.open_lightbox(&media, window, cx);
+        }
 
         if view.store.needs_rebuild().unwrap_or(false) {
             // Databases from the Electron app need their like order recovered once.
@@ -220,6 +246,8 @@ impl AppView {
             self.query.tag = None;
         }
         self.cache.clear();
+        self.covers = None;
+        self.grid_layout = None;
         self.reload_ids(cx);
     }
 
@@ -230,6 +258,8 @@ impl AppView {
                 if ids != self.ids {
                     self.ids = ids;
                     self.list.reset(self.ids.len());
+                    self.grid_layout = None;
+                    self.grid_scroll.set_offset(point(px(0.), px(0.)));
                 } else {
                     self.list.remeasure();
                 }
@@ -262,10 +292,62 @@ impl AppView {
         self.frame_count += 1;
         let mut changed = false;
 
+        if self.lightbox.is_some() {
+            if let Some(player) = self.player.take() {
+                player.stop(window, cx);
+            }
+            if let Some(player) = &mut self.lightbox_player
+                && player.pump(window, cx)
+            {
+                cx.notify();
+            }
+            return;
+        }
+
         if self.page != Page::Likes || self.ids.is_empty() {
             self.autoscroll = false;
             if let Some(player) = self.player.take() {
                 player.stop(window, cx);
+            }
+            return;
+        }
+
+        if self.grid {
+            if self.autoscroll {
+                let offset = self.grid_scroll.offset();
+                let max = self.grid_scroll.max_offset().y;
+                let next = (offset.y - px(2.5)).max(-max);
+                self.grid_scroll.set_offset(point(offset.x, next));
+                if next <= -max {
+                    self.autoscroll = false;
+                }
+                changed = true;
+            }
+            // Re-layout when the grid's width changes.
+            let width = self.grid_scroll.bounds().size.width.as_f32();
+            if self
+                .grid_layout
+                .as_ref()
+                .is_some_and(|layout| width > 0. && (layout.width - width).abs() > 1.)
+            {
+                changed = true;
+            }
+            let wanted = self.hovered_video.clone();
+            if self.player.as_ref().map(|player| &player.path) != wanted.as_ref().map(|(p, _)| p) {
+                if let Some(player) = self.player.take() {
+                    player.stop(window, cx);
+                }
+                if let (Some((path, aspect)), Some(ffmpeg)) = (wanted, self.ffmpeg.clone()) {
+                    self.player =
+                        VideoPlayer::start(&ffmpeg, &path, aspect, INLINE_SIDE, true, self.sound);
+                }
+                changed = true;
+            }
+            if let Some(player) = &mut self.player {
+                changed |= player.pump(window, cx);
+            }
+            if changed {
+                cx.notify();
             }
             return;
         }
@@ -361,9 +443,126 @@ impl AppView {
             player.stop(window, cx);
         }
         if let Some((path, aspect)) = wanted {
-            self.player = VideoPlayer::start(&ffmpeg, &path, aspect, !self.autoscroll, self.sound);
+            self.player = VideoPlayer::start(
+                &ffmpeg,
+                &path,
+                aspect,
+                INLINE_SIDE,
+                !self.autoscroll,
+                self.sound,
+            );
         }
         true
+    }
+
+    fn open_lightbox(&mut self, media: &MediaView, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(local) = media.local.clone() else {
+            // Not downloaded: show it on X instead.
+            cx.open_url(&media.remote_url);
+            return;
+        };
+        self.autoscroll = false;
+        if let Some(player) = self.player.take() {
+            player.stop(window, cx);
+        }
+        let mut media = media.clone();
+        if media.kind != crate::parse::MediaKind::Photo {
+            match &self.ffmpeg {
+                Some(ffmpeg) => {
+                    if media.aspect.is_none() {
+                        media.aspect = video::probe_aspect(ffmpeg, &local);
+                    }
+                    self.lightbox_player = VideoPlayer::start(
+                        ffmpeg,
+                        &local,
+                        media.aspect,
+                        LIGHTBOX_SIDE,
+                        true,
+                        self.sound,
+                    );
+                }
+                None => {
+                    cx.open_with_system(&local);
+                    return;
+                }
+            }
+        }
+        self.lightbox = Some(media);
+        cx.notify();
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lightbox = None;
+        if let Some(player) = self.lightbox_player.take() {
+            player.stop(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn media_action(&self, cx: &mut Context<Self>) -> MediaAction {
+        let view = cx.entity().downgrade();
+        Rc::new(move |media, window, cx| {
+            let _ = view.update(cx, |this, cx| this.open_lightbox(media, window, cx));
+        })
+    }
+
+    fn render_lightbox(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let media = self.lightbox.as_ref()?;
+        let viewport = window.viewport_size();
+        let (avail_w, avail_h) = (
+            (viewport.width - px(80.)).max(px(100.)),
+            (viewport.height - px(80.)).max(px(100.)),
+        );
+        let aspect = media.aspect.unwrap_or(16. / 9.);
+        let w = avail_w.min(avail_h * aspect);
+        let h = w / aspect;
+
+        let picture: Option<AnyElement> = if media.kind == crate::parse::MediaKind::Photo {
+            media.local.clone().map(|path| {
+                img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            })
+        } else if let Some(frame) = self.lightbox_player.as_ref().and_then(|p| p.frame()) {
+            Some(
+                img(frame)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+            )
+        } else {
+            media.poster.clone().map(|path| {
+                img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            })
+        };
+
+        Some(
+            div()
+                .id("lightbox")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(black().opacity(0.92))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                // Click anywhere to close.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)),
+                )
+                .child(div().w(w).h(h).children(picture))
+                .into_any_element(),
+        )
     }
 
     fn set_autoscroll(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -776,7 +975,7 @@ impl AppView {
             .child(SidebarGroup::new("App").child(app))
     }
 
-    fn render_likes(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_likes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let query = self.query.clone();
         let toolbar = h_flex()
@@ -863,6 +1062,23 @@ impl AppView {
                     })),
             )
             .child(
+                Button::new("grid")
+                    .small()
+                    .map(|b| if self.grid { b.primary() } else { b.outline() })
+                    .icon(IconName::LayoutDashboard)
+                    .label("Grid")
+                    .tooltip("Masonry grid; videos play while hovered")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.grid = !this.grid;
+                        this.hovered_video = None;
+                        this.autoscroll = false;
+                        if let Some(player) = this.player.take() {
+                            player.stop(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("sound")
                     .small()
                     .map(|b| if self.sound { b.primary() } else { b.outline() })
@@ -930,10 +1146,12 @@ impl AppView {
                     "Nothing matches."
                 })
                 .into_any_element()
+        } else if self.grid {
+            self.render_grid(window, cx)
         } else {
             let list = list(
                 self.list.clone(),
-                cx.processor(|this, ix: usize, _window, cx| this.render_row(ix, cx)),
+                cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
             )
             .size_full();
             div()
@@ -972,7 +1190,246 @@ impl AppView {
             .child(content)
     }
 
-    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bounds = self.grid_scroll.bounds();
+        let width = if bounds.size.width > px(0.) {
+            bounds.size.width
+        } else {
+            window.viewport_size().width - px(280.)
+        }
+        .as_f32();
+        let viewport_h = if bounds.size.height > px(0.) {
+            bounds.size.height
+        } else {
+            window.viewport_size().height
+        }
+        .as_f32();
+
+        if self.covers.is_none() {
+            self.covers = Some(Rc::new(self.store.cover_media().unwrap_or_default()));
+        }
+        let covers = self.covers.clone().unwrap_or_default();
+        if self
+            .grid_layout
+            .as_ref()
+            .is_none_or(|layout| (layout.width - width).abs() > 1.)
+        {
+            self.grid_layout = Some(masonry::layout(
+                width,
+                self.ids
+                    .iter()
+                    .map(|id| covers.get(id).map(|cover| cover.aspect)),
+            ));
+        }
+
+        let top = -self.grid_scroll.offset().y.as_f32();
+        let visible: Vec<masonry::Tile> = self
+            .grid_layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .visible(top - 800., top + viewport_h + 800.)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let height = self.grid_layout.as_ref().map_or(0., |layout| layout.height);
+        let tiles: Vec<AnyElement> = visible
+            .into_iter()
+            .filter_map(|tile| self.render_grid_tile(tile, cx))
+            .collect();
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                image_cache(self.images.clone()).size_full().child(
+                    div()
+                        .id("grid")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.grid_scroll)
+                        .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
+                            this.set_autoscroll(false, window, cx);
+                            cx.notify();
+                        }))
+                        .child(div().relative().w_full().h(px(height)).children(tiles)),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_grid_tile(
+        &mut self,
+        tile: masonry::Tile,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tweet = self.tweet_at(tile.ix)?;
+        let theme = cx.theme().clone();
+        let media = tweet.media.first().cloned();
+        let open_media = self.media_action(cx);
+
+        let area = match &media {
+            Some(media) => {
+                let is_video = media.kind != crate::parse::MediaKind::Photo;
+                let frame = self
+                    .player
+                    .as_ref()
+                    .filter(|player| {
+                        is_video && media.local.as_deref() == Some(player.path.as_path())
+                    })
+                    .and_then(|player| player.frame());
+                let playing = frame.is_some();
+                let preview = if is_video {
+                    media.poster.clone()
+                } else {
+                    media.local.clone()
+                };
+                let picture: Option<AnyElement> = match (frame, preview) {
+                    (Some(frame), _) => Some(
+                        img(frame)
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                    ),
+                    (None, Some(path)) => Some(
+                        img(path)
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                    ),
+                    (None, None) => None,
+                };
+                let item = media.clone();
+                let hover_target = media
+                    .local
+                    .clone()
+                    .filter(|_| is_video)
+                    .map(|path| (path, media.aspect));
+                div()
+                    .id(SharedString::from(format!("grid-media-{}", tweet.id)))
+                    .relative()
+                    .w_full()
+                    .h(px(tile.media_h))
+                    .bg(if playing { black() } else { theme.muted })
+                    .cursor_pointer()
+                    .children(picture)
+                    .when(is_video && !playing, |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size(px(36.))
+                                        .rounded_full()
+                                        .bg(black().opacity(0.55))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::Play).small().text_color(white()),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(tweet.media.len() > 1, |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(black().opacity(0.6))
+                                .text_xs()
+                                .text_color(white())
+                                .child(format!("1/{}", tweet.media.len())),
+                        )
+                    })
+                    .when_some(hover_target, |area, target| {
+                        area.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.hovered_video = Some(target.clone());
+                            } else if this.hovered_video.as_ref().map(|(p, _)| p) == Some(&target.0)
+                            {
+                                this.hovered_video = None;
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .on_click(move |_, window, cx| open_media(&item, window, cx))
+                    .into_any_element()
+            }
+            None => div()
+                .w_full()
+                .h(px(tile.media_h))
+                .p_3()
+                .overflow_hidden()
+                .text_sm()
+                .child(tweet.text.chars().take(400).collect::<String>())
+                .into_any_element(),
+        };
+
+        let url = tweet.url.clone();
+        let caption = h_flex()
+            .id(SharedString::from(format!("grid-caption-{}", tweet.id)))
+            .h(px(masonry::CAPTION))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .child(tweet::avatar(
+                tweet.author.avatar.as_deref(),
+                &tweet.author.display_name,
+                px(18.),
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .truncate()
+                    .flex_1()
+                    .min_w_0()
+                    .child(format!("@{}", tweet.author.username)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(short_date(&tweet.created_at)),
+            );
+
+        Some(
+            v_flex()
+                .absolute()
+                .left(px(tile.x))
+                .top(px(tile.y))
+                .w(px(tile.w))
+                .h(px(tile.h()))
+                .rounded_lg()
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(area)
+                .child(caption)
+                .into_any_element(),
+        )
+    }
+
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Pictures may be up to ~3/4 of the window tall.
+        let media_height = (window.viewport_size().height * 0.72).clamp(px(420.), px(900.));
+        let open_media = self.media_action(cx);
         let playing = self.player.as_ref().and_then(|player| {
             Some(NowPlaying {
                 path: player.path.clone(),
@@ -998,6 +1455,7 @@ impl AppView {
                     let _ = view.update(cx, |this, cx| this.confirm_delete(id.clone(), window, cx));
                 })
             },
+            open_media,
             filter_tag: Rc::new(move |tag, _, cx| {
                 let tag = tag.to_owned();
                 let _ = view.update(cx, |this, cx| {
@@ -1009,10 +1467,11 @@ impl AppView {
             .w_full()
             .flex()
             .justify_center()
-            .child(div().w_full().max_w(px(720.)).child(tweet::tweet_row(
+            .child(div().w_full().max_w(px(960.)).child(tweet::tweet_row(
                 &tweet,
                 actions,
                 playing.as_ref(),
+                media_height,
                 cx,
             )))
             .into_any_element()
@@ -1310,19 +1769,26 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let content = match self.page {
-            Page::Likes => self.render_likes(cx).into_any_element(),
+            Page::Likes => self.render_likes(window, cx).into_any_element(),
             Page::Sync => self.render_sync(cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
         };
-        h_flex()
+        let lightbox = self.render_lightbox(window, cx);
+        div()
+            .relative()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.render_sidebar(cx))
-            .child(div().flex_1().min_w_0().h_full().child(content))
+            .child(
+                h_flex()
+                    .size_full()
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(self.render_sidebar(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(content)),
+            )
+            .children(lightbox)
     }
 }
 

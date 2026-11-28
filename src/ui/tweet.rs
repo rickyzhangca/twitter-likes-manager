@@ -17,6 +17,13 @@ use crate::store::{MediaView, TweetView};
 
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type TagAction = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+/// Opens a media item in the lightbox.
+pub type MediaAction = Rc<dyn Fn(&MediaView, &mut Window, &mut App)>;
+
+/// Link color: the theme's `link` is near-black, which made links look like plain text.
+pub fn link_color() -> Hsla {
+    rgb(0x1d9bf0).into()
+}
 
 /// The video currently playing inline: its local file and latest frame.
 pub struct NowPlaying {
@@ -28,15 +35,18 @@ pub struct RowActions {
     pub edit_tags: Action,
     pub delete: Action,
     pub filter_tag: TagAction,
+    pub open_media: MediaAction,
 }
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>"]+[^\s<>".,;:!?)\]}'"]"#).expect("valid regex"));
 
+/// `media_height` caps how tall a single picture may be.
 pub fn tweet_row(
     tweet: &TweetView,
     actions: RowActions,
     playing: Option<&NowPlaying>,
+    media_height: Pixels,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -127,12 +137,25 @@ pub fn tweet_row(
         .gap_2()
         .child(header)
         .children(reply_context(tweet, cx))
-        .children(rich_text(&tweet.text, &format!("text-{id}"), cx))
-        .children(media_block(&tweet.media, &id, px(480.), playing, cx))
+        .children(rich_text(&tweet.text, &format!("text-{id}")))
+        .children(media_block(
+            &tweet.media,
+            &id,
+            media_height,
+            playing,
+            &actions.open_media,
+            cx,
+        ))
         .children(card_block(tweet, cx));
 
     if let Some(quoted) = &tweet.quoted {
-        body = body.child(quoted_block(quoted, playing, cx));
+        body = body.child(quoted_block(
+            quoted,
+            playing,
+            media_height * 0.6,
+            &actions.open_media,
+            cx,
+        ));
     }
 
     if !tweet.tags.is_empty() {
@@ -177,7 +200,13 @@ pub fn tweet_row(
         .into_any_element()
 }
 
-fn quoted_block(tweet: &TweetView, playing: Option<&NowPlaying>, cx: &App) -> AnyElement {
+fn quoted_block(
+    tweet: &TweetView,
+    playing: Option<&NowPlaying>,
+    media_height: Pixels,
+    open_media: &MediaAction,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let url = tweet.url.clone();
     v_flex()
@@ -220,12 +249,13 @@ fn quoted_block(tweet: &TweetView, playing: Option<&NowPlaying>, cx: &App) -> An
                         )),
                 ),
         )
-        .children(rich_text(&tweet.text, &format!("qtext-{}", tweet.id), cx))
+        .children(rich_text(&tweet.text, &format!("qtext-{}", tweet.id)))
         .children(media_block(
             &tweet.media,
             &format!("q{}", tweet.id),
-            px(240.),
+            media_height,
             playing,
+            open_media,
             cx,
         ))
         .into_any_element()
@@ -247,7 +277,7 @@ fn reply_context(tweet: &TweetView, cx: &App) -> Option<AnyElement> {
             .child(
                 div()
                     .id(SharedString::from(format!("reply-{}", tweet.id)))
-                    .text_color(theme.link)
+                    .text_color(link_color())
                     .cursor_pointer()
                     .hover(|style| style.underline())
                     .on_click(move |_, _, cx| cx.open_url(&url))
@@ -262,7 +292,7 @@ fn reply_context(tweet: &TweetView, cx: &App) -> Option<AnyElement> {
 }
 
 /// Tweet text with clickable, shortened links.
-fn rich_text(text: &str, id: &str, cx: &App) -> Option<AnyElement> {
+fn rich_text(text: &str, id: &str) -> Option<AnyElement> {
     if text.is_empty() {
         return None;
     }
@@ -282,7 +312,7 @@ fn rich_text(text: &str, id: &str, cx: &App) -> Option<AnyElement> {
     display.push_str(&text[last..]);
 
     let link = HighlightStyle {
-        color: Some(cx.theme().link),
+        color: Some(link_color()),
         ..Default::default()
     };
     let styled =
@@ -313,29 +343,34 @@ fn display_url(url: &str) -> String {
 fn media_block(
     media: &[MediaView],
     id: &str,
-    single_height: Pixels,
+    max_height: Pixels,
     playing: Option<&NowPlaying>,
+    open_media: &MediaAction,
     cx: &App,
 ) -> Option<AnyElement> {
     if media.is_empty() {
         return None;
     }
 
-    // Each tile keeps its picture's aspect ratio, so nothing is cropped. A single
-    // picture is as tall as it needs up to `single_height`; pairs share a row
-    // height (widths proportional to their ratios) up to 60% of that.
-    let max_row_height = if media.len() == 1 {
-        single_height
-    } else {
-        single_height * 0.6
-    };
+    // Justified rows: tiles in a row share one height and get widths in
+    // proportion to their aspect ratios, so every picture is shown whole.
+    let ratios: Vec<f32> = media.iter().map(tile_aspect).collect();
+    let row_sizes = justified_rows(&ratios, MEDIA_WIDTH, (max_height * 0.7).as_f32());
+    let row_height = max_height;
+
     let gap = px(4.);
-    let rows = media.chunks(2).enumerate().map(|(row, pair)| {
-        let ratios: Vec<f32> = pair.iter().map(tile_aspect).collect();
+    let mut start = 0;
+    let rows = row_sizes.into_iter().map(|size| {
+        let items = &media[start..start + size];
+        let first = start;
+        start += size;
+        let ratios: Vec<f32> = items.iter().map(tile_aspect).collect();
         let total: f32 = ratios.iter().sum();
-        let max_width = max_row_height * total + gap * (pair.len() as f32 - 1.);
+        // Never wider than the row is when at full height.
+        let max_width = row_height * total + gap * (size as f32 - 1.);
         h_flex().gap(gap).w_full().max_w(max_width).children(
-            pair.iter()
+            items
+                .iter()
                 .zip(ratios)
                 .enumerate()
                 .map(|(col, (item, ratio))| {
@@ -345,9 +380,10 @@ fn media_block(
                         .min_w_0()
                         .child(media_tile(
                             item,
-                            &format!("{id}-m{}", row * 2 + col),
+                            &format!("{id}-m{}", first + col),
                             ratio,
                             playing,
+                            open_media,
                             cx,
                         ))
                 }),
@@ -356,10 +392,40 @@ fn media_block(
     Some(v_flex().gap(gap).children(rows).into_any_element())
 }
 
+/// Width a tweet's media usually gets in the list (row width minus avatar and padding).
+const MEDIA_WIDTH: f32 = 860.;
+
+/// Splits pictures into rows: a row takes pictures until, laid out side by
+/// side across `width`, it would be no taller than `target` (or holds 4).
+/// Portraits therefore share a row while wide pictures get their own.
+fn justified_rows(ratios: &[f32], width: f32, target: f32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let mut count = 0;
+    let mut sum = 0.;
+    for ratio in ratios {
+        count += 1;
+        sum += ratio;
+        if count == 4 || width / sum <= target {
+            rows.push(count);
+            count = 0;
+            sum = 0.;
+        }
+    }
+    if count > 0 {
+        // A lone leftover looks odd under a full row; borrow one if possible.
+        if count == 1 && rows.last().is_some_and(|&last| last >= 3) {
+            *rows.last_mut().unwrap() -= 1;
+            count += 1;
+        }
+        rows.push(count);
+    }
+    rows
+}
+
 /// Picture ratio, clamped so extreme panoramas or strips stay usable; videos
 /// without a poster default to 16:9.
-fn tile_aspect(media: &MediaView) -> f32 {
-    media.aspect.unwrap_or(16. / 9.).clamp(0.25, 4.)
+pub fn tile_aspect(media: &MediaView) -> f32 {
+    media.aspect.unwrap_or(16. / 9.).clamp(0.3, 4.)
 }
 
 fn media_tile(
@@ -367,6 +433,7 @@ fn media_tile(
     id: &str,
     aspect: f32,
     playing: Option<&NowPlaying>,
+    open_media: &MediaAction,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -376,9 +443,9 @@ fn media_tile(
     } else {
         media.local.clone()
     };
-    let local = media.local.clone();
-    let remote = media.remote_url.clone();
     let muted = theme.muted_foreground;
+    let open = open_media.clone();
+    let item = media.clone();
 
     let mut tile = div()
         .id(SharedString::from(id.to_owned()))
@@ -389,9 +456,10 @@ fn media_tile(
         .overflow_hidden()
         .bg(theme.muted)
         .cursor_pointer()
-        .on_click(move |_, _, cx| match &local {
-            Some(path) => cx.open_with_system(path),
-            None => cx.open_url(&remote),
+        .on_click(move |_, window, cx| {
+            // Inside a quoted tweet, don't also open the quoted tweet.
+            cx.stop_propagation();
+            open(&item, window, cx);
         });
 
     let frame = playing
@@ -656,4 +724,19 @@ pub fn format_count(value: i64) -> String {
         out.push(ch);
     }
     if value < 0 { format!("-{out}") } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::justified_rows;
+
+    #[test]
+    fn rows_follow_aspect_ratios() {
+        // Four portraits share one row; two landscapes do too; three wide panoramas don't.
+        assert_eq!(justified_rows(&[0.5; 4], 860., 450.), [4]);
+        assert_eq!(justified_rows(&[1.5, 1.5], 860., 450.), [2]);
+        assert_eq!(justified_rows(&[3., 3., 3.], 860., 450.), [1, 1, 1]);
+        assert_eq!(justified_rows(&[1.0; 5], 860., 450.), [2, 2, 1]);
+        assert_eq!(justified_rows(&[0.5; 5], 860., 450.), [3, 2]);
+    }
 }

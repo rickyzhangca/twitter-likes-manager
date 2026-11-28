@@ -9,16 +9,18 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, RenderImage, Window};
 
-/// Longest side of decoded frames.
-const MAX_SIDE: f32 = 854.;
+/// Longest side of decoded frames inline, and in the lightbox.
+pub const INLINE_SIDE: f32 = 854.;
+// GPUI's sprite atlas doesn't show streamed frames larger than 1024 px.
+pub const LIGHTBOX_SIDE: f32 = 1024.;
 
 /// Frame size for a video of this width/height ratio (16:9 when unknown); even sides.
-fn frame_size(aspect: Option<f32>) -> (u32, u32) {
+fn frame_size(aspect: Option<f32>, max_side: f32) -> (u32, u32) {
     let aspect = aspect.unwrap_or(16. / 9.).clamp(0.25, 4.);
     let (w, h) = if aspect >= 1. {
-        (MAX_SIDE, MAX_SIDE / aspect)
+        (max_side, max_side / aspect)
     } else {
-        (MAX_SIDE * aspect, MAX_SIDE)
+        (max_side * aspect, max_side)
     };
     let even = |side: f32| ((side / 2.).round() as u32).max(1) * 2;
     (even(w), even(h))
@@ -61,15 +63,44 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
     })
 }
 
+/// Width/height of a video's picture, read with ffprobe (next to ffmpeg).
+pub fn probe_aspect(ffmpeg: &Path, path: &Path) -> Option<f32> {
+    let output = Command::new(ffmpeg.with_file_name("ffprobe"))
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args([
+            "stream=width,height:stream_side_data=rotation",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let mut size = lines.next()?.split(',');
+    let width: f32 = size.next()?.trim().parse().ok()?;
+    let height: f32 = size.next()?.trim().parse().ok()?;
+    // Phone videos may be stored sideways with a rotation flag.
+    let rotated = lines.any(|line| matches!(line.trim(), "90" | "-90" | "270" | "-270"));
+    (width > 0. && height > 0.).then(|| {
+        if rotated {
+            height / width
+        } else {
+            width / height
+        }
+    })
+}
+
 impl VideoPlayer {
     pub fn start(
         ffmpeg: &Path,
         path: &Path,
         aspect: Option<f32>,
+        max_side: f32,
         looped: bool,
         sound: bool,
     ) -> Option<Self> {
-        let (width, height) = frame_size(aspect);
+        let (width, height) = frame_size(aspect, max_side);
         let filter = format!(
             "scale={width}:{height}:force_original_aspect_ratio=decrease,\
              pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,format=bgra"

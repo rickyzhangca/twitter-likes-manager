@@ -3,7 +3,7 @@
 //! Local file paths are stored relative to the data directory so the whole
 //! folder can be moved or restored from an export.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::parse::{self, Card, MediaKind, ParsedCapture, ParsedTweet};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const X_ARCHIVE_AUTHOR_ID: &str = "x-data-archive-unknown";
 
 pub struct Store {
@@ -68,6 +68,20 @@ pub struct AuthorView {
     pub username: String,
     pub display_name: String,
     pub avatar: Option<PathBuf>,
+}
+
+/// Picture ratio of a tweet's first media item, plus how many it has.
+#[derive(Debug, Clone)]
+pub struct CoverMedia {
+    pub aspect: Option<f32>,
+    pub count: usize,
+}
+
+fn aspect_of(width: Option<i64>, height: Option<i64>) -> Option<f32> {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(w as f32 / h as f32),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +297,9 @@ impl Store {
                 ("position", "INTEGER NOT NULL DEFAULT 0"),
                 ("poster_url", "TEXT"),
                 ("poster_local_path", "TEXT"),
+                // Pixel size of the downloaded picture (photo, or video poster).
+                ("width", "INTEGER"),
+                ("height", "INTEGER"),
             ],
         )?;
 
@@ -304,6 +321,7 @@ impl Store {
 
         ensure_fts(&tx)?;
         fill_lang(&tx)?;
+        fill_media_sizes(&tx, &self.data_dir)?;
 
         if has_tweets && !had_sort_index {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM tweets", [], |row| row.get(0))?;
@@ -464,7 +482,7 @@ impl Store {
         tweet.media = self
             .conn
             .prepare_cached(
-                "SELECT kind, remote_url, local_path, poster_local_path FROM media
+                "SELECT kind, remote_url, local_path, poster_local_path, width, height FROM media
                  WHERE tweet_id = ? ORDER BY position, id",
             )?
             .query_map([id], |row| {
@@ -473,25 +491,15 @@ impl Store {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    aspect_of(row.get(4)?, row.get(5)?),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|(kind, remote_url, local, poster)| {
+            .map(|(kind, remote_url, local, poster, aspect)| {
                 let kind = MediaKind::from_db(&kind);
                 let local = self.abs(local);
                 let poster = self.abs(poster);
-                let picture = if kind == MediaKind::Photo {
-                    &local
-                } else {
-                    &poster
-                };
-                // Header-only read; the view caches loaded tweets.
-                let aspect = picture
-                    .as_ref()
-                    .and_then(|path| imagesize::size(path).ok())
-                    .filter(|size| size.width > 0 && size.height > 0)
-                    .map(|size| size.width as f32 / size.height as f32);
                 MediaView {
                     kind,
                     remote_url,
@@ -869,6 +877,28 @@ impl Store {
         Ok((total, added))
     }
 
+    /// First picture of every tweet that has media, for the masonry layout.
+    pub fn cover_media(&self) -> Result<HashMap<String, CoverMedia>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tweet_id, width, height FROM media ORDER BY tweet_id, position, id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                aspect_of(row.get(1)?, row.get(2)?),
+            ))
+        })?;
+        let mut covers: HashMap<String, CoverMedia> = HashMap::new();
+        for row in rows {
+            let (tweet_id, aspect) = row?;
+            covers
+                .entry(tweet_id)
+                .and_modify(|cover| cover.count += 1)
+                .or_insert(CoverMedia { aspect, count: 1 });
+        }
+        Ok(covers)
+    }
+
     // ---- downloads --------------------------------------------------------
 
     pub fn pending_downloads(&self, limit: usize) -> Result<Vec<DownloadTarget>> {
@@ -907,6 +937,14 @@ impl Store {
             stmt.execute(params![relative_path, owner, target.remote_url])?;
         } else {
             stmt.execute(params![relative_path, owner])?;
+        }
+        // Remember picture sizes for layout (a video's poster stands in for the video).
+        if sql.starts_with("UPDATE media")
+            && let Some((width, height)) = picture_size(&self.data_dir.join(relative_path))
+        {
+            self.conn
+                .prepare_cached("UPDATE media SET width = ?1, height = ?2 WHERE id = ?3")?
+                .execute(params![width, height, owner])?;
         }
         Ok(())
     }
@@ -1148,6 +1186,32 @@ pub fn effective_lang(x_lang: Option<&str>, text: &str) -> Option<String> {
 }
 
 /// Fills `tweets.lang` for rows written before the column existed.
+/// Pixel size of a picture file, from its header only.
+fn picture_size(path: &Path) -> Option<(i64, i64)> {
+    imagesize::size(path)
+        .ok()
+        .filter(|size| size.width > 0 && size.height > 0)
+        .map(|size| (size.width as i64, size.height as i64))
+}
+
+fn fill_media_sizes(conn: &Connection, data_dir: &Path) -> Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, CASE WHEN kind = 'photo' THEN local_path ELSE poster_local_path END AS picture
+             FROM media WHERE width IS NULL AND picture IS NOT NULL",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut update = conn.prepare("UPDATE media SET width = ?1, height = ?2 WHERE id = ?3")?;
+    for (id, picture) in rows {
+        if let Some((width, height)) = picture_size(&data_dir.join(picture)) {
+            update.execute(params![width, height, id])?;
+        }
+    }
+    Ok(())
+}
+
 fn fill_lang(conn: &Connection) -> Result<()> {
     let rows: Vec<(String, String, Option<String>)> = {
         let mut stmt = conn.prepare("SELECT id, text, json_extract(raw_json, '$.legacy.lang') FROM tweets WHERE lang IS NULL")?;
