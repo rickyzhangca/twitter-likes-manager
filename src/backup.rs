@@ -22,10 +22,13 @@ use crate::capture::{self, Session};
 use crate::parse::{self, CapturedResponse};
 
 /// GraphQL operations worth keeping, by the section they belong to.
-const OPERATIONS: [(&str, Section); 4] = [
+const OPERATIONS: [(&str, Section); 6] = [
     ("UserByScreenName", Section::Profile),
     ("UserTweets", Section::Posts),
     ("UserTweetsAndReplies", Section::Posts),
+    // Names X uses since late 2026 for the Posts and Replies tabs.
+    ("UserOriginalsTimeline", Section::Posts),
+    ("UserRepliesTimeline", Section::Posts),
     ("Following", Section::Following),
 ];
 
@@ -166,8 +169,19 @@ fn str_of<'a>(user: &'a Value, paths: &[&[&str]]) -> &'a str {
         .unwrap_or_default()
 }
 
+/// A count from `legacy`, or from where X has kept it since late 2026
+/// (`relationship_counts`, `tweet_counts`).
 fn int_of(user: &Value, key: &str) -> i64 {
-    user["legacy"][key].as_i64().unwrap_or(0)
+    let moved = match key {
+        "followers_count" => &user["relationship_counts"]["followers"],
+        "friends_count" => &user["relationship_counts"]["following"],
+        "statuses_count" => &user["tweet_counts"]["tweets"],
+        _ => &Value::Null,
+    };
+    moved
+        .as_i64()
+        .or_else(|| user["legacy"][key].as_i64())
+        .unwrap_or(0)
 }
 
 pub fn parse_profile(body: &str) -> Option<ProfileInfo> {
@@ -596,14 +610,23 @@ async fn run(
     let listener = tokio::spawn(listen(page.clone(), captured.clone()));
     let result = async {
         progress(format!("Backing up @{account}: profile…"));
-        page.goto(format!("https://x.com/{account}")).await?;
-        tokio::time::sleep(Duration::from_secs(4)).await;
-
+        // The Posts tab (originals and reposts) and the Replies tab are
+        // separate timelines; the profile itself loads with the first.
+        scroll(
+            &page,
+            &format!("https://x.com/{account}"),
+            Section::Posts,
+            "posts",
+            cancel,
+            captured,
+            progress,
+        )
+        .await?;
         scroll(
             &page,
             &format!("https://x.com/{account}/with_replies"),
             Section::Posts,
-            "posts and replies",
+            "replies",
             cancel,
             captured,
             progress,
@@ -652,13 +675,22 @@ async fn scroll(
             .unwrap_or(0);
         if count == last {
             idle += 1;
-            if idle >= 6 {
+            if idle >= 10 {
                 return Ok(());
             }
         } else {
             idle = 0;
             last = count;
             progress(format!("Backing up {label}: {count} pages loaded…"));
+        }
+        // X only asks for the next page when the list's end scrolls into
+        // view; once it sits at the bottom a stalled load never retries, so
+        // back up a little first whenever nothing new arrived.
+        if idle > 0 {
+            page.evaluate("window.scrollBy(0, -1600)")
+                .await
+                .context("The Chrome window was closed")?;
+            tokio::time::sleep(Duration::from_millis(600)).await;
         }
         page.evaluate(
             "(() => { const a = document.querySelectorAll('[data-testid=\"cellInnerDiv\"]');
@@ -834,6 +866,19 @@ mod tests {
             posts[1].in_reply_to.as_deref(),
             Some("https://x.com/other/status/100")
         );
+    }
+
+    #[test]
+    fn counts_from_new_fields() {
+        let mut me = user("10", "me");
+        me["relationship_counts"] = json!({ "followers": 3, "following": 1465 });
+        me["tweet_counts"] = json!({ "tweets": 180, "media_tweets": 131 });
+        assert_eq!(int_of(&me, "followers_count"), 3);
+        assert_eq!(int_of(&me, "friends_count"), 1465);
+        assert_eq!(int_of(&me, "statuses_count"), 180);
+        assert_eq!(int_of(&user("1", "old"), "followers_count"), 5);
+        assert!(section_of("https://x.com/i/api/graphql/x/UserOriginalsTimeline?v=1").is_some());
+        assert!(section_of("https://x.com/i/api/graphql/x/UserRepliesTimeline?v=1").is_some());
     }
 
     #[test]
