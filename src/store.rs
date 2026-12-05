@@ -899,6 +899,17 @@ impl Store {
         Ok(covers)
     }
 
+    /// Every tweet's text (first 500 characters), for sizing grid tiles.
+    pub fn tweet_texts(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, substr(text, 1, 500) FROM tweets")?;
+        let texts = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(texts)
+    }
+
     // ---- downloads --------------------------------------------------------
 
     pub fn pending_downloads(&self, limit: usize) -> Result<Vec<DownloadTarget>> {

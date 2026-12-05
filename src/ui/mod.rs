@@ -111,6 +111,8 @@ pub struct AppView {
     /// Masonry grid instead of the list.
     grid: bool,
     covers: Option<Rc<HashMap<String, crate::store::CoverMedia>>>,
+    /// Tweet texts for sizing grid tiles; loaded with `covers`.
+    grid_texts: Option<Rc<HashMap<String, String>>>,
     grid_layout: Option<masonry::Layout>,
     grid_scroll: ScrollHandle,
     /// Video tile under the mouse in the grid; it plays while hovered.
@@ -217,6 +219,7 @@ impl AppView {
             // `TLM_VIEW=grid` starts in the grid (for screenshots).
             grid: std::env::var("TLM_VIEW").as_deref() == Ok("grid"),
             covers: None,
+            grid_texts: None,
             grid_layout: None,
             grid_scroll: ScrollHandle::new(),
             hovered_video: None,
@@ -255,6 +258,7 @@ impl AppView {
         }
         self.cache.clear();
         self.covers = None;
+        self.grid_texts = None;
         self.grid_layout = None;
         self.reload_ids(cx);
     }
@@ -1217,6 +1221,10 @@ impl AppView {
             self.covers = Some(Rc::new(self.store.cover_media().unwrap_or_default()));
         }
         let covers = self.covers.clone().unwrap_or_default();
+        if self.grid_texts.is_none() {
+            self.grid_texts = Some(Rc::new(self.store.tweet_texts().unwrap_or_default()));
+        }
+        let texts = self.grid_texts.clone().unwrap_or_default();
         if self
             .grid_layout
             .as_ref()
@@ -1224,9 +1232,10 @@ impl AppView {
         {
             self.grid_layout = Some(masonry::layout(
                 width,
-                self.ids
-                    .iter()
-                    .map(|id| covers.get(id).map(|cover| cover.aspect)),
+                self.ids.iter().map(|id| masonry::Item {
+                    media: covers.get(id).map(|cover| cover.aspect),
+                    text: texts.get(id).map_or("", String::as_str),
+                }),
             ));
         }
 
@@ -1373,15 +1382,28 @@ impl AppView {
                     .on_click(move |_, window, cx| open_media(&item, window, cx))
                     .into_any_element()
             }
-            None => div()
-                .w_full()
-                .h(px(tile.media_h))
-                .p_3()
-                .overflow_hidden()
-                .text_sm()
-                .child(tweet.text.chars().take(400).collect::<String>())
-                .into_any_element(),
+            None => div().into_any_element(),
         };
+        let text = (tile.text_lines > 0).then(|| {
+            let shown = tweet.text.trim();
+            div()
+                .w_full()
+                .h(px(tile.text_h))
+                .px(px(masonry::TEXT_PAD))
+                .pt(px(masonry::TEXT_PAD))
+                .overflow_hidden()
+                .text_size(px(masonry::TEXT_SIZE))
+                .line_height(px(masonry::TEXT_LINE))
+                .line_clamp(tile.text_lines)
+                .when(shown.is_empty(), |text| {
+                    text.text_color(theme.muted_foreground)
+                })
+                .child(if shown.is_empty() {
+                    "(no text)".to_owned()
+                } else {
+                    shown.chars().take(500).collect::<String>()
+                })
+        });
 
         let url = tweet.url.clone();
         let caption = h_flex()
@@ -1429,6 +1451,7 @@ impl AppView {
                 .border_color(theme.border)
                 .bg(theme.background)
                 .child(area)
+                .children(text)
                 .child(caption)
                 .into_any_element(),
         )
