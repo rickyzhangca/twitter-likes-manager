@@ -42,7 +42,15 @@ pub fn run(root: PathBuf) {
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-            let bounds = Bounds::centered(None, size(px(1180.), px(880.)), cx);
+            // `TLM_WINDOW=WxH` sets the window size (for screenshots).
+            let (w, h) = std::env::var("TLM_WINDOW")
+                .ok()
+                .and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                })
+                .unwrap_or((1180., 880.));
+            let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -191,7 +199,7 @@ impl AppView {
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             search,
             login_token,
-            images: LruImageCache::new(64, cx),
+            images: LruImageCache::new(96, cx),
             stats: Stats::default(),
             tags: Vec::new(),
             sync_log: Vec::new(),
@@ -1228,7 +1236,7 @@ impl AppView {
             .as_ref()
             .map(|layout| {
                 layout
-                    .visible(top - 800., top + viewport_h + 800.)
+                    .visible(top - 400., top + viewport_h + 400.)
                     .copied()
                     .collect()
             })
@@ -1771,6 +1779,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        self.images.update(cx, |images, _| images.begin_frame());
         let content = match self.page {
             Page::Likes => self.render_likes(window, cx).into_any_element(),
             Page::Sync => self.render_sync(cx).into_any_element(),

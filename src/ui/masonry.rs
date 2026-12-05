@@ -4,7 +4,8 @@
 pub const GAP: f32 = 12.;
 pub const PADDING: f32 = 20.;
 pub const CAPTION: f32 = 34.;
-const MIN_COLUMN: f32 = 240.;
+const MIN_COLUMN: f32 = 340.;
+const MAX_COLUMNS: usize = 5;
 /// Height of the text area for tweets without media.
 const TEXT_CARD: f32 = 150.;
 
@@ -35,7 +36,7 @@ pub struct Layout {
 /// width/height ratio when known.
 pub fn layout(width: f32, items: impl IntoIterator<Item = Option<Option<f32>>>) -> Layout {
     let inner = (width - 2. * PADDING).max(MIN_COLUMN);
-    let columns = (((inner + GAP) / (MIN_COLUMN + GAP)).floor() as usize).max(1);
+    let columns = (((inner + GAP) / (MIN_COLUMN + GAP)).floor() as usize).clamp(1, MAX_COLUMNS);
     let column_width = (inner - GAP * (columns as f32 - 1.)) / columns as f32;
     let mut heights = vec![PADDING; columns];
     let mut tiles = Vec::new();
@@ -85,7 +86,7 @@ mod tests {
     #[test]
     fn fills_shortest_column() {
         // 2 columns at this width.
-        let layout = layout(560., [Some(Some(1.)), Some(Some(0.5)), None, Some(None)]);
+        let layout = layout(760., [Some(Some(1.)), Some(Some(0.5)), None, Some(None)]);
         let columns: Vec<f32> = layout.tiles.iter().map(|t| t.x).collect();
         assert_eq!(columns[0], PADDING);
         assert!(columns[1] > PADDING);
@@ -94,5 +95,15 @@ mod tests {
         assert!((layout.tiles[1].media_h - 2. * layout.tiles[0].media_h).abs() < 0.01);
         assert_eq!(layout.tiles[2].media_h, TEXT_CARD);
         assert_eq!(layout.visible(0., 100.).count(), 2);
+    }
+
+    #[test]
+    fn caps_column_count() {
+        let layout = layout(5000., (0..10).map(|_| Some(Some(1.))));
+        let mut xs: Vec<f32> = layout.tiles.iter().map(|t| t.x).collect();
+        xs.dedup();
+        xs.sort_by(f32::total_cmp);
+        xs.dedup();
+        assert_eq!(xs.len(), MAX_COLUMNS);
     }
 }

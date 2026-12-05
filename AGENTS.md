@@ -7,7 +7,7 @@ A private macOS app that archives the user's X (Twitter) likes locally — text,
 - `cargo build`, `cargo clippy`, `cargo test`, `cargo fmt`. The toolchain is pinned in `rust-toolchain.toml` (gpui-pre needs a recent stable).
 - `cargo run --release` starts the app.
 - `cargo run -- cli` prints archive stats; `cli search <text>`, `cli rebuild`, `cli download` run headless.
-- `TLM_DATA_DIR=/some/copy cargo run` points the app at another data folder. Test risky changes on a copy of the real data, never on `~/Library/Application Support/Twitter Likes Manager` itself. `TLM_PAGE=sync|settings` opens that page first , `TLM_SEARCH=<text>` starts with a search , `TLM_VIEW=grid` in the grid and `TLM_LIGHTBOX=1` opens the first media in the lightbox (useful for window screenshots).
+- `TLM_DATA_DIR=/some/copy cargo run` points the app at another data folder. Test risky changes on a copy of the real data, never on `~/Library/Application Support/Twitter Likes Manager` itself. `TLM_PAGE=sync|settings` opens that page first, `TLM_SEARCH=<text>` starts with a search, `TLM_VIEW=grid` opens the grid, `TLM_LIGHTBOX=1` opens the first media in the lightbox, `TLM_WINDOW=2400x1400` sets the window size (useful for window screenshots).
 
 ## Architecture
 

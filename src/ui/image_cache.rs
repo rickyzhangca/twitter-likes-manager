@@ -10,9 +10,12 @@ use gpui_kit::{
     Resource, Window,
 };
 
+/// Least-recently-used by frame: an image drawn in the current frame is never
+/// evicted, so a screen showing more images than `capacity` (the grid view)
+/// grows the cache instead of evicting images that are still loading.
 pub struct LruImageCache {
     items: HashMap<u64, (ImageCacheItem, u64)>,
-    clock: u64,
+    frame: u64,
     capacity: usize,
 }
 
@@ -20,9 +23,14 @@ impl LruImageCache {
     pub fn new(capacity: usize, cx: &mut App) -> Entity<Self> {
         cx.new(|_| Self {
             items: HashMap::new(),
-            clock: 0,
+            frame: 1,
             capacity,
         })
+    }
+
+    /// Call once per window render, before any image is drawn.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
     }
 }
 
@@ -37,20 +45,19 @@ impl ImageCache for LruImageCache {
         resource.hash(&mut hasher);
         let key = hasher.finish();
 
-        self.clock += 1;
-        let clock = self.clock;
+        let frame = self.frame;
         let entry = self
             .items
             .entry(key)
-            .or_insert_with(|| (ImageCacheItem::new(resource, cx), clock));
-        entry.1 = clock;
+            .or_insert_with(|| (ImageCacheItem::new(resource, cx), frame));
+        entry.1 = frame;
         let result = entry.0.use_image(window);
 
         while self.items.len() > self.capacity {
             let Some(oldest) = self
                 .items
                 .iter()
-                .filter(|(other, _)| **other != key)
+                .filter(|(_, (_, used))| *used < frame)
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(other, _)| *other)
             else {
